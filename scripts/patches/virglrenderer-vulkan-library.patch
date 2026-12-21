@@ -1,0 +1,29 @@
+diff --git a/meson.build b/meson.build
+index ba4692b..4d9b2cc 100644
+--- a/meson.build
++++ b/meson.build
+@@ -277,7 +277,8 @@ if with_venus
+       gbm_dep = dependency('gbm')
+    endif
+ 
+-   add_project_link_arguments('-lMoltenVK', language : 'c')
++   # MoltenVK by default; 'vulkan' links the Khronos loader (any driver, e.g. KosmicKrisp).
++   add_project_link_arguments('-l' + get_option('vulkan-library'), language : 'c')
+    add_project_arguments('-I/opt/homebrew/opt/molten-vk/libexec/include', language : 'c')
+ 
+    conf_data.set('ENABLE_VENUS', 1)
+diff --git a/meson_options.txt b/meson_options.txt
+index c64cbed..612b86f 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -123,3 +123,10 @@ option(
+   choices : [ 'percetto', 'perfetto', 'sysprof', 'stderr', 'none' ],
+   description : 'enable emitting traces using the selected backend'
+ )
++
++option(
++  'vulkan-library',
++  type : 'string',
++  value : 'MoltenVK',
++  description : 'library Venus links for Vulkan: MoltenVK, or vulkan for the Khronos loader'
++)

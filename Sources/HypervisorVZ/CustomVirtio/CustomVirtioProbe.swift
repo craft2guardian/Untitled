@@ -1,4 +1,5 @@
 import Foundation
+import HypervisorCore
 
 // Stage 1 of the GPU work (Documentation/GPU.md): prove that devices we
 // implement ourselves with macOS 27's VZCustomVirtioDevice API are found by
@@ -16,6 +17,10 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
     /// `console=hvcN` for it on the kernel command line to send kernel
     /// messages through it.
     case console
+    /// virtio-gpu (VirtIO device ID 16), 2D only: our own GPU device model
+    /// (`VirtioGPU2D`). Replaces the framework's graphics device, so the
+    /// built-in display view shows nothing; use a snapshot to see the guest.
+    case gpu
 
     /// The modern VirtIO PCI device ID the guest sees (0x1040 + device ID),
     /// as printed by the kernel's PCI scan, e.g. `[1af4:1044]`.
@@ -25,6 +30,7 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
         switch self {
         case .rng: 4
         case .console: 3
+        case .gpu: 16
         }
     }
 
@@ -121,7 +127,7 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
     let log: CustomVirtioProbeLog
     let deviceQueue: DispatchQueue
     /// Set on `deviceQueue` when the framework creates the device.
-    private var device: VZCustomVirtioDevice?
+    private(set) var device: VZCustomVirtioDevice?
 
     init(_ kind: ExperimentalVirtioDevice) {
         log = CustomVirtioProbeLog(device: kind)
@@ -129,10 +135,11 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
         super.init()
     }
 
-    static func make(_ kind: ExperimentalVirtioDevice) -> CustomVirtioProbe {
+    static func make(_ kind: ExperimentalVirtioDevice, display: DisplayConfiguration) -> CustomVirtioProbe {
         switch kind {
         case .rng: VirtioRNGProbe(kind)
         case .console: VirtioConsoleProbe(kind)
+        case .gpu: VirtioGPUProbe(display: display)
         }
     }
 

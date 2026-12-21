@@ -25,13 +25,15 @@ usage: hvctl <command> [options]
   detach-media <name>          Stop attaching installation media (after install)
   boot-kernel --kernel PATH [--initrd PATH] [--cmdline STR] [--cpus N]
               [--memory-mib N] [--disk PATH] [--timeout SECONDS]
-              [--probe-virtio rng,console] [--probe-capture PATH]
+              [--probe-virtio rng,console,gpu] [--probe-capture PATH]
+              [--gpu-snapshot PATH]
                                Boot an ARM64 kernel Image in a throwaway VM.
                                --timeout force-stops it after SECONDS.
                                --probe-virtio adds experimental custom VirtIO
                                devices (macOS 27) and prints what they saw;
                                --probe-capture saves what the guest wrote to
-                               the console probe.
+                               the console probe; --gpu-snapshot saves what
+                               the gpu probe showed last, as PNG.
 
 Console: when attached to a terminal, input is raw. Press Ctrl-] to detach
 (a graceful stop is requested; press Ctrl-] again to force stop).
@@ -266,13 +268,14 @@ func cmdBootKernel(_ args: Arguments) async throws -> Int32 {
     }
     let status = try await runAttached(manager: manager, id: bundle.id, timeout: timeout)
     if !probes.isEmpty {
-        reportProbes(manager.session(for: bundle.id)?.backend, capturePath: args.options["probe-capture"])
+        reportProbes(manager.session(for: bundle.id)?.backend, capturePath: args.options["probe-capture"],
+                     snapshotPath: args.options["gpu-snapshot"])
     }
     return status
 }
 
 @MainActor
-func reportProbes(_ backend: VMBackend?, capturePath: String?) {
+func reportProbes(_ backend: VMBackend?, capturePath: String?, snapshotPath: String?) {
     #if canImport(Virtualization)
     guard let logs = (backend as? VZBackend)?.probeLogs, !logs.isEmpty else {
         printErr("[hvctl] no probe devices were created")
@@ -286,6 +289,18 @@ func reportProbes(_ backend: VMBackend?, capturePath: String?) {
                 printErr("  captured guest output saved to \(path)")
             } catch {
                 printErr("  could not save captured output: \(error.localizedDescription)")
+            }
+        }
+        if log.device == .gpu, let path = snapshotPath {
+            guard let frame = (backend as? VZBackend)?.experimentalGPUFrame() else {
+                printErr("  no snapshot: the guest never set a scanout")
+                continue
+            }
+            do {
+                try FrameImage.writePNG(frame, to: URL(fileURLWithPath: path))
+                printErr("  scanout \(frame.width)x\(frame.height) \(frame.format) saved to \(path)")
+            } catch {
+                printErr("  could not save snapshot: \(error.localizedDescription)")
             }
         }
     }

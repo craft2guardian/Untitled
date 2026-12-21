@@ -28,7 +28,9 @@ enum VZMachineBuilder {
         vz.bootLoader = try makeBootLoader(c.boot, bundle: bundle)
         vz.storageDevices = try makeStorage(c, bundle: bundle)
         vz.networkDevices = makeNetwork(c.network)
-        vz.graphicsDevices = [makeGraphics(c.display)]
+        // Our own virtio-gpu replaces the framework's: two GPUs would leave
+        // the guest's console on whichever probes first.
+        vz.graphicsDevices = experimental.contains(.gpu) ? [] : [makeGraphics(c.display)]
         vz.keyboards = [VZUSBKeyboardConfiguration()]
         vz.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
 
@@ -74,7 +76,7 @@ enum VZMachineBuilder {
 
         var output = Output(configuration: vz, serialInput: serialInput, serialOutput: serialOutput)
         if !experimental.isEmpty {
-            try addExperimentalDevices(experimental, to: &output)
+            try addExperimentalDevices(experimental, display: c.display, to: &output)
         }
 
         do {
@@ -87,13 +89,16 @@ enum VZMachineBuilder {
 
     // MARK: Experimental custom VirtIO devices
 
-    static func addExperimentalDevices(_ devices: Set<ExperimentalVirtioDevice>, to output: inout Output) throws {
+    static func addExperimentalDevices(_ devices: Set<ExperimentalVirtioDevice>, display: DisplayConfiguration,
+                                      to output: inout Output) throws {
         #if compiler(>=6.4)
         guard #available(macOS 27, *) else {
             throw VMError.capabilityUnavailable("custom VirtIO devices (they need macOS 27 or later)")
         }
         // Stable order so PCI slot assignment is the same on every boot.
-        let probes = ExperimentalVirtioDevice.allCases.filter(devices.contains).map(CustomVirtioProbe.make)
+        let probes = ExperimentalVirtioDevice.allCases.filter(devices.contains).map {
+            CustomVirtioProbe.make($0, display: display)
+        }
         output.configuration.customVirtioDevices = probes.map { $0.makeConfiguration() }
         output.probes = probes
         output.probeLogs = probes.map(\.log)

@@ -224,6 +224,17 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         serialOutput = nil
     }
 
+    /// What our experimental virtio-gpu shows, or nil when it is not enabled,
+    /// the build lacks the macOS 27 SDK, or the guest has set no scanout.
+    public func experimentalGPUFrame() -> VirtioGPU2D.Frame? {
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) {
+            for case let gpu as VirtioGPUProbe in probes { return gpu.snapshot() }
+        }
+        #endif
+        return nil
+    }
+
     // MARK: Display
 
     public func makeDisplayView() -> NSView {

@@ -19,6 +19,7 @@ import sys
 import time
 
 os.environ.setdefault("VN_DEBUG", "init")
+os.environ.setdefault("VK_LOADER_DEBUG", "error,warn,driver")
 
 vk = C.CDLL("libvulkan.so.1")
 
@@ -113,6 +114,25 @@ def version(v):
 
 TYPES = {0: "other", 1: "integrated", 2: "discrete", 3: "virtual", 4: "cpu"}
 
+def dump_capsets():
+    """The Venus capset as the guest kernel reports it (DRM_IOCTL_VIRTGPU_GET_CAPS)."""
+    import fcntl
+    import glob
+    import struct
+    for node in sorted(glob.glob("/dev/dri/renderD*")):
+        buf = C.create_string_buffer(4096)
+        args = bytearray(struct.pack("<IIQII", 4, 0, C.addressof(buf), 4096, 0))
+        try:
+            with open(node, "rb+", buffering=0) as f:
+                fcntl.ioctl(f.fileno(), 0xC0186449, args)
+        except OSError as error:
+            print(f"VK capset 4 on {node}: {error}")
+            continue
+        words = struct.unpack("<12I", buf.raw[:48])
+        print(f"VK capset 4 on {node}: first words {' '.join(f'{w:#x}' for w in words)}")
+
+
+dump_capsets()
 for name in sorted(os.listdir("/usr/share/vulkan/icd.d")) if os.path.isdir("/usr/share/vulkan/icd.d") else []:
     print(f"VK icd {name}")
 

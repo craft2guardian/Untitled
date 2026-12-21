@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    name: macOS (Apple silicon) build + tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sw_vers; uname -m; xcodebuild -version; swift --version
+          ls /Applications | grep -i xcode || true
+      - name: Build
+        run: swift build --arch arm64
+      - name: Test
+        run: swift test --arch arm64
+      - name: Bundle and sign
+        run: scripts/build.sh
+      - name: hvctl smoke test
+        run: |
+          build/hvctl info
+          build/hvctl create "CI VM" --disk-gib 8 --memory-gib 2 --cpus 2
+          build/hvctl list
+          rm -rf "$HOME/Library/Application Support/HYPERVISOR/VMs/CI VM.hypervm"
+
+  linux:
+    name: Linux (portable core)
+    runs-on: ubuntu-latest
+    container: swift:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build
+      - run: swift test

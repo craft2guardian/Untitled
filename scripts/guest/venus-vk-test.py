@@ -161,6 +161,23 @@ if chosen is None:
 physical, name = chosen
 print(f"VK using {name}")
 
+
+class ExtensionProperties(C.Structure):
+    _fields_ = [("extensionName", C.c_char * 256), ("specVersion", u32)]
+
+
+count = u32()
+vk.vkEnumerateDeviceExtensionProperties(physical, None, C.byref(count), None)
+extensions = (ExtensionProperties * count.value)()
+vk.vkEnumerateDeviceExtensionProperties(physical, None, C.byref(count), extensions)
+names = {e.extensionName.decode() for e in extensions}
+print(f"VK device extensions: {len(names)}")
+# What a compositor (KWin through Zink, GBM, dma-buf) would need.
+for wanted in ("VK_KHR_swapchain", "VK_EXT_image_drm_format_modifier", "VK_KHR_external_memory_fd",
+               "VK_EXT_external_memory_dma_buf", "VK_KHR_external_semaphore_fd", "VK_KHR_timeline_semaphore",
+               "VK_EXT_queue_family_foreign", "VK_KHR_dynamic_rendering"):
+    print(f"VK ext {wanted}: {'yes' if wanted in names else 'no'}")
+
 memory_props = MemoryProperties()
 vk.vkGetPhysicalDeviceMemoryProperties(physical, C.byref(memory_props))
 for i in range(memory_props.memoryHeapCount):

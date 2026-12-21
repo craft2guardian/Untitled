@@ -14,6 +14,10 @@ final class FakeBackend: VMBackend {
     private(set) var state: VMState = .stopped { didSet { continuation.yield(.stateChanged(state)) } }
     private(set) var preparedConfiguration: VMConfiguration?
     var failNextStart = false
+    /// Console chunks emitted on start (simulates a kernel boot log).
+    var bootLog: [String] = ["Linux version 6.x\n"]
+
+    func emitConsole(_ text: String) { continuation.yield(.consoleOutput(Data(text.utf8))) }
 
     init() { (events, continuation) = AsyncStream.makeStream(of: VMEvent.self) }
 
@@ -26,7 +30,7 @@ final class FakeBackend: VMBackend {
         try VMLifecycle.check(.start, in: state)
         state = .starting
         if failNextStart { failNextStart = false; state = .error("boom"); throw VMError.backend("boom") }
-        continuation.yield(.consoleOutput(Data("Linux version 6.x\n".utf8)))
+        for chunk in bootLog { continuation.yield(.consoleOutput(Data(chunk.utf8))) }
         state = .running
     }
 
@@ -105,6 +109,41 @@ final class VMManagerTests: XCTestCase {
         // Console output was persisted in the bundle.
         let log = try String(contentsOf: session.bundle.context.url(for: .consoleLog), encoding: .utf8)
         XCTAssertTrue(log.contains("Linux version"))
+    }
+
+    /// Regression: hvctl and the session both iterated the backend stream, so
+    /// each saw an interleaved fraction of the console. Subscribers must each
+    /// get everything, in order, including output from before they subscribed.
+    func testEverySubscriberGetsTheWholeConsoleInOrder() async throws {
+        let id = try makeVM().id
+        try await manager.perform(.start, on: id) // creates the session
+        try await manager.perform(.forceStop, on: id)
+        let backend = factory.created[0]
+        let lines = (0..<500).map { "[ \($0)] line \($0)\n" }
+        backend.bootLog = Array(lines[..<250])
+
+        try await manager.perform(.start, on: id)
+        let session = try XCTUnwrap(manager.session(for: id))
+        let early = session.subscribe()
+        await waitUntil { session.consoleTail.contains("line 249") }
+        let late = session.subscribe() // replay brings it up to date
+        for line in lines[250...] { backend.emitConsole(line) }
+        backend.emitConsole("END\n")
+
+        func collect(_ stream: AsyncStream<VMEvent>) async -> String {
+            var text = ""
+            for await event in stream {
+                if case let .consoleOutput(data) = event { text += String(decoding: data, as: UTF8.self) }
+                if text.hasSuffix("END\n") { break }
+            }
+            return text
+        }
+        let expected = (lines + ["END\n"]).joined()
+        let lateText = await collect(late)
+        let earlyText = await collect(early)
+        XCTAssertTrue(lateText.hasSuffix(expected), "late subscriber missed or reordered output")
+        XCTAssertTrue(earlyText.hasSuffix(expected), "early subscriber missed or reordered output")
+        XCTAssertTrue(session.consoleTail.hasSuffix(expected), "session lost output")
     }
 
     func testInvalidOperationsAreRejected() async throws {

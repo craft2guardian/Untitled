@@ -100,7 +100,9 @@ public protocol VMBackend: AnyObject {
     var state: VMState { get }
     /// Backend-specific limits used for validation (vCPU, memory ranges).
     var limits: HostLimits { get }
-    /// Event stream. A backend yields to it for its whole lifetime.
+    /// Event stream. A backend yields to it for its whole lifetime. It has a
+    /// single consumer, the owning `VMSession`; everyone else uses
+    /// `VMSession.subscribe()`. Backends must not drop events.
     var events: AsyncStream<VMEvent> { get }
 
     /// Build and validate the backend's machine description. Must be called

@@ -29,7 +29,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
     private let displayViews = NSHashTable<VZVirtualMachineView>.weakObjects()
 
     public override init() {
-        (events, continuation) = AsyncStream.makeStream(of: VMEvent.self, bufferingPolicy: .bufferingNewest(512))
+        (events, continuation) = AsyncStream.makeStream(of: VMEvent.self, bufferingPolicy: .unbounded)
         super.init()
     }
 

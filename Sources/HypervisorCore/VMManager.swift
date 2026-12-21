@@ -19,15 +19,36 @@ public final class VMSession {
     static let consoleTailLimit = 64 * 1024
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var consoleLog: FileHandle?
+    /// Raw recent console bytes, replayed to new subscribers. Kept as bytes so
+    /// a UTF-8 sequence split across chunks is not corrupted.
+    @ObservationIgnored private var consoleBuffer = Data()
+    @ObservationIgnored private var subscribers: [UUID: AsyncStream<VMEvent>.Continuation] = [:]
 
     init(bundle: VMBundle, backend: VMBackend) {
         self.bundle = bundle
         self.backend = backend
+        // The session is the backend stream's only consumer: an AsyncStream
+        // gives each element to just one iterator, so a second reader would
+        // see an interleaved fraction. Others read via `subscribe()`.
         eventTask = Task { [weak self] in
             for await event in backend.events {
                 self?.handle(event)
             }
         }
+    }
+
+    /// A stream of every event from now on. With `replayConsole`, it first
+    /// yields the console output already received (up to the tail limit), so a
+    /// subscriber that attaches after start still sees the boot log.
+    public func subscribe(replayConsole: Bool = true) -> AsyncStream<VMEvent> {
+        let (stream, continuation) = AsyncStream.makeStream(of: VMEvent.self)
+        if replayConsole, !consoleBuffer.isEmpty { continuation.yield(.consoleOutput(consoleBuffer)) }
+        let id = UUID()
+        subscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.subscribers[id] = nil }
+        }
+        return stream
     }
 
     func update(bundle: VMBundle) { self.bundle = bundle }
@@ -63,13 +84,15 @@ public final class VMSession {
         case let .networkDisconnected(message):
             lastError = "Network disconnected: \(message)"
         }
+        for subscriber in subscribers.values { subscriber.yield(event) }
     }
 
     private func appendConsole(_ data: Data) {
-        consoleTail += String(decoding: data, as: UTF8.self)
-        if consoleTail.utf8.count > Self.consoleTailLimit {
-            consoleTail = String(consoleTail.suffix(Self.consoleTailLimit / 2))
+        consoleBuffer.append(data)
+        if consoleBuffer.count > Self.consoleTailLimit {
+            consoleBuffer = Data(consoleBuffer.suffix(Self.consoleTailLimit / 2))
         }
+        consoleTail = String(decoding: consoleBuffer, as: UTF8.self)
         if consoleLog == nil {
             let url = bundle.context.url(for: .consoleLog)
             if !FileManager.default.fileExists(atPath: url.path) {

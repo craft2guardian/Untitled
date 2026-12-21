@@ -81,11 +81,11 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         tearDownSerial()
         let vm = VZVirtualMachine(configuration: output.configuration) // main queue
         vm.delegate = self
-        stateObservation = vm.observe(\.state, options: [.new]) { [weak self] vm, _ in
+        stateObservation = vm.observe(\.state, options: [.new]) { [weak self] _, _ in
             // Observed on macOS 27: KVO is not delivered on the main thread, so
             // hop before touching main-actor state or reading VM properties
             // (which must be read on the VM's queue, the main queue).
-            Self.onMain { self?.syncState(vm.state) }
+            Self.onMain { self?.syncMachineState() }
         }
         machine = vm
         self.configuration = configuration
@@ -234,6 +234,11 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         return machine
     }
 
+    /// Re-read the machine's state. Call on the main actor (the VM's queue).
+    private func syncMachineState() {
+        if let machine { syncState(machine.state) }
+    }
+
     private func syncState(_ s: VZVirtualMachine.State) {
         switch s {
         case .stopped: state = .stopped
@@ -250,7 +255,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         }
     }
 
-    static func describe(_ error: Error) -> String {
+    nonisolated static func describe(_ error: Error) -> String {
         let ns = error as NSError
         var text = ns.localizedDescription
         if let reason = ns.localizedFailureReason { text += " (\(reason))" }
@@ -263,7 +268,7 @@ extension VZBackend: VZVirtualMachineDelegate {
     /// Run `body` on the main actor: inline when already on the main thread,
     /// otherwise asynchronously on the main queue. Framework callbacks are not
     /// guaranteed to arrive on the main thread, so never assume it.
-    nonisolated static func onMain(_ body: @escaping @MainActor () -> Void) {
+    nonisolated static func onMain(_ body: @escaping @Sendable @MainActor () -> Void) {
         if Thread.isMainThread {
             MainActor.assumeIsolated(body)
         } else {
@@ -275,7 +280,7 @@ extension VZBackend: VZVirtualMachineDelegate {
         Self.onMain { [weak self] in
             guard let self else { return }
             continuation.yield(.guestStopped)
-            syncState(virtualMachine.state)
+            syncMachineState()
         }
     }
 
@@ -285,7 +290,7 @@ extension VZBackend: VZVirtualMachineDelegate {
             guard let self else { return }
             lastStopError = message
             continuation.yield(.stoppedWithError(message))
-            syncState(virtualMachine.state)
+            syncMachineState()
         }
     }
 

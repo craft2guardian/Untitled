@@ -22,16 +22,27 @@ public struct ISOInfo: Sendable, Equatable {
     public var volumeIdentifier: String
     /// El Torito boot catalog has an EFI (platform 0xEF) entry.
     public var hasEFIBootEntry: Bool
-    /// `/EFI/BOOT/BOOTAA64.EFI` exists in the ISO 9660 tree.
+    /// An AArch64 UEFI loader exists in `/EFI/BOOT`: a `BOOT*.EFI` whose PE
+    /// machine is 0xAA64 (or named BOOTAA64.EFI when it is not a readable PE).
     public var hasARM64EFILoader: Bool
-    /// `/EFI/BOOT/BOOTX64.EFI` exists in the ISO 9660 tree.
+    /// An x86-64 UEFI loader exists in `/EFI/BOOT` (judged as above).
     public var hasX86_64EFILoader: Bool
+    /// The `BOOT*.EFI` files found, with their PE machine types.
+    public var efiLoaders: [EFILoader] = []
 
     public var architectureVerdict: ArchitectureVerdict {
         if hasARM64EFILoader { return .arm64 }
         if hasX86_64EFILoader { return .wrongArchitecture("x86_64") }
         return .undetermined
     }
+}
+
+public struct EFILoader: Sendable, Equatable {
+    public static let arm64: UInt16 = 0xAA64
+    public static let x86_64: UInt16 = 0x8664
+    public var name: String
+    /// PE/COFF machine type, nil if the file is not a readable PE image.
+    public var machine: UInt16?
 }
 
 public enum ArchitectureVerdict: Sendable, Equatable {
@@ -69,7 +80,7 @@ public enum BootImageInspector {
             var messages = ["ISO 9660 image, volume \"\(info.volumeIdentifier)\"."]
             switch info.architectureVerdict {
             case .arm64:
-                messages.append("Contains an AArch64 UEFI loader (EFI/BOOT/BOOTAA64.EFI).")
+                messages.append("Contains an AArch64 UEFI loader in EFI/BOOT (PE machine 0xAA64).")
                 return InstallMediaAssessment(kind: kind, usable: true, messages: messages)
             case let .wrongArchitecture(arch):
                 messages.append("This is \(arch) media. Download the aarch64 image instead; x86 guests cannot run on Apple Silicon with hardware virtualisation.")
@@ -170,11 +181,36 @@ public enum BootImageInspector {
         let hasEFI = (catalog.flatMap { try? catalogHasEFIEntry(sector: $0, reader: reader) }) ?? false
         let root = pvd.subdata(in: 156..<190) // root directory record
         let bootDir = try? findDirectory(path: ["EFI", "BOOT"], fromRecord: root, reader: reader)
-        let names = bootDir.flatMap { try? listDirectory(record: $0, reader: reader).map(\.name) } ?? []
+        let files = bootDir.flatMap { try? listDirectory(record: $0, reader: reader) } ?? []
+
+        // Decide by what the loaders are, not what they are called: Fedora's
+        // aarch64 media also ships a "bootx64.efi" that is an ARM64 binary.
+        var loaders: [EFILoader] = []
+        for file in files where !file.isDirectory && file.name.hasPrefix("BOOT") && file.name.hasSuffix(".EFI") {
+            loaders.append(EFILoader(name: file.name, machine: peMachine(of: file, reader: reader)))
+        }
+        func present(_ machine: UInt16, fallbackName: String) -> Bool {
+            loaders.contains { $0.machine == machine || ($0.machine == nil && $0.name == fallbackName) }
+        }
         return ISOInfo(volumeIdentifier: volumeID,
                        hasEFIBootEntry: hasEFI,
-                       hasARM64EFILoader: names.contains("BOOTAA64.EFI"),
-                       hasX86_64EFILoader: names.contains("BOOTX64.EFI"))
+                       hasARM64EFILoader: present(EFILoader.arm64, fallbackName: "BOOTAA64.EFI"),
+                       hasX86_64EFILoader: present(EFILoader.x86_64, fallbackName: "BOOTX64.EFI"),
+                       efiLoaders: loaders)
+    }
+
+    /// PE/COFF machine field of a file in the ISO: "MZ", e_lfanew at 0x3C,
+    /// "PE\0\0", then the u16 machine. nil if it is not a readable PE image.
+    private static func peMachine(of file: DirectoryEntry, reader: some ByteReader) -> UInt16? {
+        let start = UInt64(file.record.uint32LE(at: 2)) * UInt64(sectorSize)
+        let size = file.record.uint32LE(at: 10)
+        guard size >= 0x40, let dos = try? reader.read(offset: start, count: 0x40), dos.count == 0x40,
+              dos[0] == 0x4D, dos[1] == 0x5A else { return nil }
+        let peOffset = dos.uint32LE(at: 0x3C)
+        guard peOffset + 6 <= size,
+              let pe = try? reader.read(offset: start + UInt64(peOffset), count: 6), pe.count == 6,
+              Array(pe[0..<4]) == [0x50, 0x45, 0, 0] else { return nil }
+        return pe.uint16LE(at: 4)
     }
 
     private static func catalogHasEFIEntry(sector: UInt32, reader: some ByteReader) throws -> Bool {
@@ -195,9 +231,29 @@ public enum BootImageInspector {
     }
 
     struct DirectoryEntry {
+        /// Upper-cased name: the Rock Ridge name when present, else the
+        /// ISO 9660 name without its ";1" version suffix.
         var name: String
         var isDirectory: Bool
         var record: Data
+    }
+
+    /// Rock Ridge alternate name (SUSP "NM" entries) from a directory
+    /// record's System Use area. ISO 9660 names are limited and get mangled
+    /// (Fedora's BOOTAA64.EFI appears as BOOTAA640.EFI); the RR name is real.
+    static func rockRidgeName(_ rec: Data, nameLength: Int) -> String? {
+        var offset = 33 + nameLength + (nameLength % 2 == 0 ? 1 : 0)
+        var name = Data()
+        while offset + 4 <= rec.count {
+            let length = Int(rec[offset + 2])
+            guard length >= 4, offset + length <= rec.count else { break }
+            if rec[offset] == 0x4E, rec[offset + 1] == 0x4D, length >= 5 { // "NM"
+                let flags = rec[offset + 4]
+                if flags & 0x06 == 0 { name.append(rec.subdata(in: (offset + 5)..<(offset + length))) } // skip "."/".."
+            }
+            offset += length
+        }
+        return name.isEmpty ? nil : String(decoding: name, as: UTF8.self)
     }
 
     private static func findDirectory(path: [String], fromRecord record: Data, reader: some ByteReader) throws -> Data? {
@@ -231,9 +287,14 @@ public enum BootImageInspector {
             if 33 + nameLength <= rec.count {
                 let raw = rec.subdata(in: 33..<(33 + nameLength))
                 if !(nameLength == 1 && (raw[raw.startIndex] == 0 || raw[raw.startIndex] == 1)) { // skip . and ..
-                    var name = String(decoding: raw, as: UTF8.self).uppercased()
-                    if let semi = name.firstIndex(of: ";") { name = String(name[..<semi]) }
-                    if name.hasSuffix(".") { name.removeLast() }
+                    var name: String
+                    if let rr = rockRidgeName(rec, nameLength: nameLength) {
+                        name = rr.uppercased()
+                    } else {
+                        name = String(decoding: raw, as: UTF8.self).uppercased()
+                        if let semi = name.firstIndex(of: ";") { name = String(name[..<semi]) }
+                        if name.hasSuffix(".") { name.removeLast() }
+                    }
                     entries.append(DirectoryEntry(name: name, isDirectory: rec[25] & 0x02 != 0, record: rec))
                 }
             }

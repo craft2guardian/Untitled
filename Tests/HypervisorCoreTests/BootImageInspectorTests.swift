@@ -7,16 +7,37 @@ import XCTest
 enum SyntheticISO {
     static let sector = 2048
 
-    static func directoryRecord(name: [UInt8], extent: UInt32, size: UInt32, isDirectory: Bool) -> [UInt8] {
+    /// A file in /EFI/BOOT: ISO 9660 name, optional Rock Ridge name, and the
+    /// PE machine type to write into its header (nil = empty file).
+    struct File {
+        var isoName: String
+        var rockRidgeName: String? = nil
+        var machine: UInt16? = nil
+    }
+
+    static func directoryRecord(name: [UInt8], extent: UInt32, size: UInt32, isDirectory: Bool,
+                                rockRidgeName: String? = nil) -> [UInt8] {
         let padding = name.count % 2 == 0 ? 1 : 0
-        var r = [UInt8](repeating: 0, count: 33 + name.count + padding)
+        var su: [UInt8] = []
+        if let rr = rockRidgeName { su = Array("NM".utf8) + [UInt8(5 + rr.utf8.count), 1, 0] + Array(rr.utf8) }
+        var r = [UInt8](repeating: 0, count: 33 + name.count + padding + su.count)
         r[0] = UInt8(r.count)
         put32(&r, 2, extent); put32BE(&r, 6, extent)
         put32(&r, 10, size); put32BE(&r, 14, size)
         r[25] = isDirectory ? 0x02 : 0x00
         r[32] = UInt8(name.count)
         r.replaceSubrange(33..<(33 + name.count), with: name)
+        r.replaceSubrange((33 + name.count + padding)..<r.count, with: su)
         return r
+    }
+
+    /// Minimal PE header: "MZ", e_lfanew = 0x40, "PE\0\0", machine.
+    static func peStub(machine: UInt16) -> [UInt8] {
+        var b = [UInt8](repeating: 0, count: 0x80)
+        b[0] = 0x4D; b[1] = 0x5A; b[0x3C] = 0x40
+        b.replaceSubrange(0x40..<0x44, with: [0x50, 0x45, 0, 0])
+        b[0x44] = UInt8(machine & 0xFF); b[0x45] = UInt8(machine >> 8)
+        return b
     }
 
     static func put32(_ a: inout [UInt8], _ i: Int, _ v: UInt32) {
@@ -35,7 +56,11 @@ enum SyntheticISO {
     }
 
     static func make(loaders: [String], volume: String = "Fedora-KDE-Live-42") -> Data {
-        var image = [UInt8](repeating: 0, count: sector * 24)
+        make(files: loaders.map { File(isoName: $0) }, volume: volume)
+    }
+
+    static func make(files: [File], volume: String = "Fedora-KDE-Live-42") -> Data {
+        var image = [UInt8](repeating: 0, count: sector * (24 + files.count))
         func write(_ bytes: [UInt8], sector s: Int, at offset: Int = 0) {
             image.replaceSubrange((s * sector + offset)..<(s * sector + offset + bytes.count), with: bytes)
         }
@@ -56,8 +81,19 @@ enum SyntheticISO {
         // 20: /   21: /EFI   22: /EFI/BOOT
         write(directory(20, 20, [directoryRecord(name: Array("EFI".utf8), extent: 21, size: UInt32(sector), isDirectory: true)]), sector: 20)
         write(directory(21, 20, [directoryRecord(name: Array("BOOT".utf8), extent: 22, size: UInt32(sector), isDirectory: true)]), sector: 21)
-        let files = loaders.map { directoryRecord(name: Array("\($0);1".utf8), extent: 23, size: 0, isDirectory: false) }
-        write(directory(22, 21, files), sector: 22)
+        var records: [[UInt8]] = []
+        for (i, file) in files.enumerated() {
+            let extent = 23 + i
+            var size: UInt32 = 0
+            if let machine = file.machine {
+                let stub = peStub(machine: machine)
+                write(stub, sector: extent)
+                size = UInt32(stub.count)
+            }
+            records.append(directoryRecord(name: Array("\(file.isoName);1".utf8), extent: UInt32(extent), size: size,
+                                           isDirectory: false, rockRidgeName: file.rockRidgeName))
+        }
+        write(directory(22, 21, records), sector: 22)
         return Data(image)
     }
 }
@@ -75,6 +111,28 @@ final class BootImageInspectorTests: XCTestCase {
         XCTAssertTrue(info.hasEFIBootEntry)
         XCTAssertTrue(info.hasARM64EFILoader)
         XCTAssertEqual(info.architectureVerdict, .arm64)
+    }
+
+    /// Regression from the real Fedora 45 KDE aarch64 ISO: Rock Ridge holds the
+    /// real names (BOOTAA64.EFI is mangled to BOOTAA640.EFI in ISO 9660), and
+    /// a "bootx64.efi" ships that is really an ARM64 binary.
+    func testFedora45StyleISOWithRockRidgeAndMisnamedLoader() throws {
+        let iso = SyntheticISO.make(files: [
+            .init(isoName: "BOOTAA640.EFI", rockRidgeName: "BOOTAA64.EFI", machine: EFILoader.arm64),
+            .init(isoName: "BOOTAA641.EFI", rockRidgeName: "bootaa64.efi", machine: EFILoader.arm64),
+            .init(isoName: "BOOTX64.EFI", rockRidgeName: "bootx64.efi", machine: EFILoader.arm64),
+            .init(isoName: "GRUBAA64.EFI", rockRidgeName: "grubaa64.efi", machine: EFILoader.arm64),
+        ], volume: "Fedora-KDE-Live-45")
+        guard case let .iso9660(info) = try inspect(iso) else { return XCTFail("not detected as ISO") }
+        XCTAssertEqual(info.architectureVerdict, .arm64)
+        XCTAssertFalse(info.hasX86_64EFILoader, "bootx64.efi is an ARM64 binary")
+        XCTAssertEqual(Set(info.efiLoaders.map(\.name)), ["BOOTAA64.EFI", "BOOTX64.EFI"])
+    }
+
+    func testX86LoaderJudgedByPEMachine() throws {
+        let iso = SyntheticISO.make(files: [.init(isoName: "BOOTX64.EFI", machine: EFILoader.x86_64)])
+        guard case let .iso9660(info) = try inspect(iso) else { return XCTFail("not detected as ISO") }
+        XCTAssertEqual(info.architectureVerdict, .wrongArchitecture("x86_64"))
     }
 
     func testX86ISOIsRejected() throws {

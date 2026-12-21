@@ -82,8 +82,10 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         let vm = VZVirtualMachine(configuration: output.configuration) // main queue
         vm.delegate = self
         stateObservation = vm.observe(\.state, options: [.new]) { [weak self] vm, _ in
-            // KVO fires on the VM's queue, which is the main queue.
-            MainActor.assumeIsolated { self?.syncState(vm.state) }
+            // Observed on macOS 27: KVO is not delivered on the main thread, so
+            // hop before touching main-actor state or reading VM properties
+            // (which must be read on the VM's queue, the main queue).
+            Self.onMain { self?.syncState(vm.state) }
         }
         machine = vm
         self.configuration = configuration
@@ -258,16 +260,29 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
 }
 
 extension VZBackend: VZVirtualMachineDelegate {
+    /// Run `body` on the main actor: inline when already on the main thread,
+    /// otherwise asynchronously on the main queue. Framework callbacks are not
+    /// guaranteed to arrive on the main thread, so never assume it.
+    nonisolated static func onMain(_ body: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(body)
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated(body) }
+        }
+    }
+
     nonisolated public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        MainActor.assumeIsolated {
+        Self.onMain { [weak self] in
+            guard let self else { return }
             continuation.yield(.guestStopped)
             syncState(virtualMachine.state)
         }
     }
 
     nonisolated public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        MainActor.assumeIsolated {
-            let message = Self.describe(error)
+        let message = Self.describe(error)
+        Self.onMain { [weak self] in
+            guard let self else { return }
             lastStopError = message
             continuation.yield(.stoppedWithError(message))
             syncState(virtualMachine.state)
@@ -278,7 +293,7 @@ extension VZBackend: VZVirtualMachineDelegate {
                                            networkDevice: VZNetworkDevice,
                                            attachmentWasDisconnectedWithError error: Error) {
         let message = error.localizedDescription
-        MainActor.assumeIsolated { _ = continuation.yield(.networkDisconnected(message)) }
+        Self.onMain { [weak self] in _ = self?.continuation.yield(.networkDisconnected(message)) }
     }
 }
 #endif

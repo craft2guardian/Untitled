@@ -38,7 +38,8 @@ Each stage is verified on the M5 before the next one starts.
 | 1 | Custom devices are found by a stock Fedora kernel; data moves both ways through their queues | ✅ verified 2026-12-21 (below) |
 | 2a | Our own virtio-gpu device model, 2D only, driven by the stock guest driver | ✅ verified 2026-12-21 (below) |
 | 2b | Display path decision: replace the framework's display, or render only next to it | ✅ decided 2026-12-21: **render-only** (below) |
-| 3 | Blob resources through a shared memory region; showing a render-only result through the framework's GPU in the guest | not started |
+| 3a | Blob resources and host memory mapped into the guest through a VirtIO shared memory region | ✅ verified 2026-12-21 (below) |
+| 3b | Cost of copying a render-only result to the framework's GPU in the guest | not started |
 | 4 | Venus context: virglrenderer + MoltenVK on the host | not started |
 | 5 | Fedora KDE on venus/Zink; measure against llvmpipe | not started |
 
@@ -176,3 +177,72 @@ What this means for the next stages: a buffer rendered on our device has to
 reach the framework's GPU inside the guest. That is a copy through guest
 memory (Mesa/KWin multi-GPU, or PRIME with linear buffers). Its cost is
 measured in stage 3, before any Venus work.
+
+## Stage 3a: blob resources and host-visible memory (`gpu-blob`)
+
+`--probe-virtio gpu-blob` is the render-only GPU plus three things:
+
+* **Blob resources** (`VIRTIO_GPU_F_RESOURCE_BLOB`), with `blob_alignment` set
+  to the host page size, 16 KiB (`VIRTIO_GPU_F_BLOB_ALIGNMENT`; the config
+  space grows to 20 bytes).
+* **A 256 MiB host-visible region**, shared memory region ID 1, made with
+  `VZVirtioSharedMemoryRegionConfiguration`. The framework allows one region
+  per device. Host blobs are anonymous `mmap` pages. MAP_BLOB maps them into
+  the region with `mapMemory`, and UNMAP_BLOB takes them out.
+* **Bare 3D contexts** (`VIRTIO_GPU_F_VIRGL`, no capsets): CTX_CREATE,
+  DESTROY, ATTACH and DETACH only. Host blobs need a context. No commands are
+  executed yet (SUBMIT_3D answers an error).
+
+What makes it safe, all covered by `VirtioGPUBlobTests` on Linux:
+
+* Map and unmap run one at a time, in the guest's order, so an unmap always
+  reaches the region before a later map of the same range.
+* A blob's pages are owned by its pending unmap. They are never freed while
+  the guest can still reach them, even when the guest releases a blob that
+  is still mapped.
+* A device reset takes every mapping out of the region.
+* Offsets and sizes are checked for alignment, overflow, the region's end
+  and overlap with other mappings.
+* MAP_BLOB and UNMAP_BLOB answer when the framework's completion arrives.
+  Their queue elements are returned then. Replies after a reset are dropped.
+
+`gpu-blob` is a test device. Every new host blob starts with a marker
+(`HVHOST`, 0, 0, resource ID, 4 × 0xA5). The report logs the first bytes and
+an FNV-1a checksum of each blob when it is unmapped or released. A real
+device would hand out zeroed memory.
+
+### Verified on the M5 (live ISO, 2026-12-21)
+
+A Python script in the guest drove the stock driver through DRM ioctls on
+`renderD129`. It was typed in over the serial console and run with `sudo`.
+
+* The kernel printed `Host memory window: 0x180000000 +0x10000000`, then
+  `+virgl +resource_blob +host_visible +blob_alignment` and `KMS disabled`.
+  The negotiated features were 0x0000000530000029.
+* `renderD128` (the framework's GPU) reports no 3D, blob or host-visible
+  support. `renderD129` (ours) reports all three, with alignment 16384.
+* **Host → guest:** the guest's `mmap` of a new host blob read the host's
+  marker with the right resource ID. Two blobs mapped at once each showed
+  their own marker.
+* **Guest → host:** the guest wrote a 64 KiB pattern with FNV-1a
+  `f68fe56f9a742325`. When it closed the blob, the host logged the same
+  checksum for the same pages.
+* 4 maps, 4 unmaps, 8 deferred replies and 0 error responses. All maps
+  together took 1,430 µs on the host, about 0.36 ms each. In the guest,
+  creating and mapping a 64 MiB blob took 0.9 ms.
+* Copy speed, measured with Python slice copies (so a lower bound, not a
+  memcpy figure), 5 passes over 64 MiB:
+
+  | Memory | Write | Read |
+  |---|---|---|
+  | Host blob through the region | 10.24 GB/s | 3.41 GB/s |
+  | Guest anonymous memory | 20.55 GB/s | 5.38 GB/s |
+
+  Host-visible memory is slower than guest RAM in this test, about half the
+  write speed. The cause is not yet known. One candidate is that host pages
+  are touched for the first time during the first pass.
+
+Not checked in this run: whether the live desktop is affected by `+virgl` on
+our device. Mesa may try virgl on `renderD129` and fall back, because it
+finds no capsets. `gpu` (without blobs) stays the setting for using the
+desktop.

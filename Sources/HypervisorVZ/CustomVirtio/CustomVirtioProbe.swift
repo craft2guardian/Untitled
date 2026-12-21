@@ -26,6 +26,15 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
     /// do not work: the framework's view forwards no input to a VM without
     /// its own graphics device (verified 2026-12-21).
     case gpuDisplay = "gpu-display"
+    /// Render-only virtio-gpu that also offers blob resources, a 256 MiB
+    /// host-visible memory region and bare 3D contexts (stage 3). A test
+    /// device: new host blobs start with a marker, and the report logs what
+    /// the guest left in each blob. The guest's Mesa may try virgl on it and
+    /// fall back to software, as there are no capsets.
+    case gpuBlob = "gpu-blob"
+
+    /// The virtio-gpu variants; a VM has at most one.
+    public var isGPU: Bool { virtioDeviceID == 16 }
 
     /// The modern VirtIO PCI device ID the guest sees (0x1040 + device ID),
     /// as printed by the kernel's PCI scan, e.g. `[1af4:1044]`.
@@ -35,7 +44,7 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
         switch self {
         case .rng: 4
         case .console: 3
-        case .gpu, .gpuDisplay: 16
+        case .gpu, .gpuDisplay, .gpuBlob: 16
         }
     }
 
@@ -59,8 +68,8 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
             }
             result.insert(device)
         }
-        if result.contains(.gpu) && result.contains(.gpuDisplay) {
-            throw ParseError(description: "Choose one of gpu (render-only) and gpu-display.")
+        if result.filter(\.isGPU).count > 1 {
+            throw ParseError(description: "Choose one of gpu (render-only), gpu-blob and gpu-display.")
         }
         return result
     }
@@ -147,8 +156,7 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
         switch kind {
         case .rng: VirtioRNGProbe(kind)
         case .console: VirtioConsoleProbe(kind)
-        case .gpu: VirtioGPUProbe(display: display, renderOnly: true)
-        case .gpuDisplay: VirtioGPUProbe(display: display, renderOnly: false)
+        case .gpu, .gpuDisplay, .gpuBlob: VirtioGPUProbe(kind, display: display)
         }
     }
 
@@ -169,8 +177,9 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
     /// Subclasses return false for queues whose elements they must not consume.
     func drains(queue index: UInt16) -> Bool { true }
 
-    /// Handle one element. The caller returns it to the queue afterwards.
-    func handle(_ element: VZVirtioQueueElement, queue index: UInt16) {}
+    /// Handle one element. Return true to have the caller return it to the
+    /// queue now, false to return it yourself later (on `deviceQueue`).
+    func handle(_ element: VZVirtioQueueElement, queue index: UInt16) -> Bool { true }
 
     // MARK: VZCustomVirtioDeviceConfigurationDelegate
 
@@ -209,8 +218,9 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
         guard drains(queue: index) else { return }
         while let element = queue.nextElement() {
             log.add("q\(index) elements")
-            handle(element, queue: index)
-            element.returnToQueue()
+            if handle(element, queue: index) {
+                element.returnToQueue()
+            }
         }
     }
 }
@@ -225,9 +235,9 @@ final class VirtioRNGProbe: CustomVirtioProbe {
         c.virtioQueueCount = 1
     }
 
-    override func handle(_ element: VZVirtioQueueElement, queue index: UInt16) {
+    override func handle(_ element: VZVirtioQueueElement, queue index: UInt16) -> Bool {
         let length = element.writeBuffersAvailableByteCount
-        guard length > 0 else { return }
+        guard length > 0 else { return true }
         var bytes = [UInt8](repeating: 0, count: length)
         arc4random_buf(&bytes, length)
         do {
@@ -239,6 +249,7 @@ final class VirtioRNGProbe: CustomVirtioProbe {
             log.add("write errors")
             log.note("write of \(length) bytes failed: \(error.localizedDescription)")
         }
+        return true
     }
 }
 
@@ -260,10 +271,10 @@ final class VirtioConsoleProbe: CustomVirtioProbe {
     /// re-post it and notify again, forever.
     override func drains(queue index: UInt16) -> Bool { index == 1 }
 
-    override func handle(_ element: VZVirtioQueueElement, queue index: UInt16) {
+    override func handle(_ element: VZVirtioQueueElement, queue index: UInt16) -> Bool {
         // Read the guest's buffers once (the guest can change them while we look).
         let length = element.readBuffersAvailableByteCount
-        guard length > 0 else { return }
+        guard length > 0 else { return true }
         do {
             let data = try element.readBytes(withExactLength: length)
             log.capture(data)
@@ -272,6 +283,7 @@ final class VirtioConsoleProbe: CustomVirtioProbe {
             log.add("read errors")
             log.note("read of \(length) bytes failed: \(error.localizedDescription)")
         }
+        return true
     }
 }
 #endif

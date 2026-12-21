@@ -20,31 +20,76 @@ final class VZGuestMemory: GuestMemory {
     }
 }
 
-/// Stage 2 (Documentation/GPU.md): our own virtio-gpu, 2D only. The device
-/// behaviour lives in `VirtioGPU2D` (portable, unit-tested); this class
-/// connects it to the framework's queues and guest memory.
+/// The virtio-gpu host-visible shared memory region (ID 1). The framework
+/// calls completions on the device queue, where the GPU model runs.
+@available(macOS 27, *)
+final class VZHostVisibleRegion: HostVisibleRegion {
+    let region: VZVirtioSharedMemoryRegion
+    let log: CustomVirtioProbeLog
+
+    init(_ region: VZVirtioSharedMemoryRegion, log: CustomVirtioProbeLog) {
+        self.region = region
+        self.log = log
+    }
+
+    var size: UInt64 { region.size }
+
+    func map(_ pages: HostPages, offset: UInt64, completion: @escaping (Bool) -> Void) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        region.mapMemory(pages.base, atOffset: offset, size: UInt64(pages.size)) { [log] error in
+            // `pages` stays alive in the model until the matching unmap is done.
+            if let error { log.note("mapMemory at \(offset) (\(pages.size) bytes) failed: \(error.localizedDescription)") }
+            log.add("region maps")
+            log.add("region map µs", Int((DispatchTime.now().uptimeNanoseconds - start) / 1000))
+            completion(error == nil)
+        }
+    }
+
+    func unmap(offset: UInt64, size: UInt64, completion: @escaping (Bool) -> Void) {
+        region.unmapMemory(atOffset: offset, size: size) { [log] error in
+            if let error { log.note("unmapMemory at \(offset) failed: \(error.localizedDescription)") }
+            log.add("region unmaps")
+            completion(error == nil)
+        }
+    }
+}
+
+/// Our own virtio-gpu (Documentation/GPU.md, stages 2 and 3). The device
+/// behaviour lives in `VirtioGPU2D` and VirtioGPUBlob.swift (portable,
+/// unit-tested); this class connects it to the framework's queues, guest
+/// memory and shared memory region.
 ///
-/// Queue 0 is the control queue, queue 1 the cursor queue. No optional
-/// features are offered, so the guest driver uses 2D commands only.
+/// Queue 0 is the control queue, queue 1 the cursor queue. `gpu` and
+/// `gpu-display` offer no optional features (2D commands only); `gpu-blob`
+/// offers blob resources and bare 3D contexts.
 @available(macOS 27, *)
 final class VirtioGPUProbe: CustomVirtioProbe {
+    static let hostVisibleRegionID: UInt8 = 1
+    static let hostVisibleSize: UInt64 = 256 << 20
+
     private let memory = VZGuestMemory()
     private let gpu: VirtioGPU2D
     private var loggedErrors = 0
+    /// Bumped on device reset: replies for elements taken before it are dropped.
+    private var generation = 0
     /// Called on the device queue when the scanout or cursor changes.
     private var changeHandler: (() -> Void)?
 
-    init(display: DisplayConfiguration, renderOnly: Bool) {
+    init(_ kind: ExperimentalVirtioDevice, display: DisplayConfiguration) {
+        precondition(kind.isGPU)
+        let pageSize = UInt32(getpagesize())
         gpu = VirtioGPU2D(memory: memory,
                           displayWidth: UInt32(clamping: display.widthPixels),
                           displayHeight: UInt32(clamping: display.heightPixels),
-                          scanoutCount: renderOnly ? 0 : 1)
-        super.init(renderOnly ? .gpu : .gpuDisplay)
+                          scanoutCount: kind == .gpuDisplay ? 1 : 0,
+                          blob: kind == .gpuBlob ? .init(alignment: pageSize, contexts: true, stamp: true) : nil)
+        super.init(kind)
         gpu.onFlush = { [unowned self] _ in
             log.add("scanout flushes")
             changeHandler?()
         }
         gpu.onCursorChange = { [unowned self] in changeHandler?() }
+        gpu.onBlobEvent = { [unowned self] in log.note($0) }
     }
 
     override func describe(_ c: VZCustomVirtioDeviceConfiguration) {
@@ -52,21 +97,39 @@ final class VirtioGPUProbe: CustomVirtioProbe {
         c.pciSubclassID = 0x80  // other
         c.virtioQueueCount = 2
         c.deviceSpecificConfiguration = VZVirtioDeviceSpecificConfiguration(configurationData: Data(gpu.configurationSpace))
+        let features = gpu.offeredFeatures
+        if features != 0 {
+            c.optionalFeatures.subset0 |= UInt32(truncatingIfNeeded: features)
+            c.optionalFeatures.subset1 |= UInt32(truncatingIfNeeded: features >> 32)
+        }
+        if gpu.blobOptions != nil {
+            c.sharedMemoryRegions = [VZVirtioSharedMemoryRegionConfiguration(regionID: Self.hostVisibleRegionID,
+                                                                             size: Self.hostVisibleSize)]
+            log.note("offering features 0x\(String(features, radix: 16)), host-visible region \(Self.hostVisibleSize >> 20) MiB, "
+                     + "blob alignment \(getpagesize()); framework allows \(VZCustomVirtioDeviceConfiguration.maximumAllowedSharedMemoryRegionCount) regions")
+        }
     }
 
     override func customVirtioConfiguration(_ deviceConfiguration: VZCustomVirtioDeviceConfiguration,
                                             didCreateDevice device: VZCustomVirtioDevice) {
         super.customVirtioConfiguration(deviceConfiguration, didCreateDevice: device)
         memory.device = device
+        if let region = device.sharedMemoryRegions.first(where: { $0.regionID == Self.hostVisibleRegionID }) {
+            gpu.hostVisible = VZHostVisibleRegion(region, log: log)
+            log.note("host-visible region \(region.regionID): \(region.size) bytes")
+        } else if gpu.blobOptions != nil {
+            log.note("the framework created no host-visible region; MAP_BLOB will fail")
+        }
     }
 
     override func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
         super.customVirtioDeviceWillReset(device)
-        // Guest memory spans do not survive a reset.
+        generation += 1
+        // Guest memory spans do not survive a reset; mappings are taken down.
         gpu.reset()
     }
 
-    override func handle(_ element: VZVirtioQueueElement, queue index: UInt16) {
+    override func handle(_ element: VZVirtioQueueElement, queue index: UInt16) -> Bool {
         let length = element.readBuffersAvailableByteCount
         let request: [UInt8]
         do {
@@ -74,11 +137,39 @@ final class VirtioGPUProbe: CustomVirtioProbe {
             request = [UInt8](try element.readBytes(withExactLength: length))
         } catch {
             log.add("read errors")
-            return
+            return true
         }
-        let response = index == 0 ? gpu.handleControl(request) : gpu.handleCursor(request)
-        count(request: request, response: response, queue: index)
+        if index != 0 {
+            let response = gpu.handleCursor(request)
+            count(request: request, response: response, queue: index)
+            write(response, to: element)
+            return true
+        }
+        // MAP_BLOB and UNMAP_BLOB answer once the region is done, later on
+        // this queue; everything else answers before handleControl returns.
+        // Both flags are only touched on the device queue.
+        var answered = false
+        var handleReturned = false
+        let taken = generation
+        gpu.handleControl(request) { [weak self] response in
+            answered = true
+            guard let self else { return }
+            self.count(request: request, response: response, queue: index)
+            guard self.generation == taken else {
+                // The device was reset; the element belongs to the old queue.
+                self.log.add("replies dropped after reset")
+                return
+            }
+            self.write(response, to: element)
+            // A late reply returns its element itself.
+            if handleReturned { element.returnToQueue() }
+        }
+        handleReturned = true
+        if !answered { log.add("deferred replies") }
+        return answered
+    }
 
+    private func write(_ response: [UInt8], to element: VZVirtioQueueElement) {
         let room = min(element.writeBuffersAvailableByteCount, response.count)
         guard room > 0 else { return }
         do {

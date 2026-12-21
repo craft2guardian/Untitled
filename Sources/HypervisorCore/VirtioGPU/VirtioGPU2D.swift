@@ -1,9 +1,10 @@
 import Foundation
 
-/// A VirtIO GPU device model, 2D commands only (VirtIO 1.3 §5.7), with no
-/// optional features. This is the device behaviour only: a backend feeds it
-/// request bytes from the control and cursor queues and writes back the
-/// response bytes it returns.
+/// A VirtIO GPU device model (VirtIO 1.3 §5.7): the 2D commands, and
+/// optionally blob resources, host-visible memory and bare 3D contexts
+/// (`BlobOptions`, in VirtioGPUBlob.swift). This is the device behaviour
+/// only: a backend feeds it request bytes from the control and cursor queues
+/// and writes back the response bytes it returns.
 ///
 /// Everything the guest sends is untrusted. Every size, offset and ID is
 /// checked before use, all arithmetic is overflow-checked, and host memory
@@ -25,6 +26,19 @@ public final class VirtioGPU2D {
         case getCapsetInfo = 0x0108
         case getCapset = 0x0109
         case getEDID = 0x010A
+        case resourceAssignUUID = 0x010B
+        case resourceCreateBlob = 0x010C
+        case setScanoutBlob = 0x010D
+        case ctxCreate = 0x0200
+        case ctxDestroy = 0x0201
+        case ctxAttachResource = 0x0202
+        case ctxDetachResource = 0x0203
+        case resourceCreate3D = 0x0204
+        case transferToHost3D = 0x0205
+        case transferFromHost3D = 0x0206
+        case submit3D = 0x0207
+        case resourceMapBlob = 0x0208
+        case resourceUnmapBlob = 0x0209
         case updateCursor = 0x0300
         case moveCursor = 0x0301
     }
@@ -32,6 +46,7 @@ public final class VirtioGPU2D {
     public enum Response: UInt32 {
         case okNoData = 0x1100
         case okDisplayInfo = 0x1101
+        case okMapInfo = 0x1106
         case errUnspecified = 0x1200
         case errOutOfMemory = 0x1201
         case errInvalidScanoutID = 0x1202
@@ -124,10 +139,24 @@ public final class VirtioGPU2D {
     /// shows its desktop on another GPU).
     public let scanoutCount: UInt32
     public private(set) var cursor = CursorState()
-    private let memory: GuestMemory
-    private var resources: [UInt32: Resource] = [:]
-    private var resourceBytes = 0
+    let memory: GuestMemory
+    var resources: [UInt32: Resource] = [:]
+    var resourceBytes = 0
     private var scanout: (resourceID: UInt32, rect: Rect)?
+
+    // Blob state (VirtioGPUBlob.swift).
+    /// Nil when blob resources are not offered.
+    public let blobOptions: BlobOptions?
+    /// The shared memory region with ID 1. The backend sets it once the
+    /// device exists; MAP_BLOB fails until then.
+    public var hostVisible: HostVisibleRegion?
+    /// Called with a line of text for blob events worth logging.
+    public var onBlobEvent: ((String) -> Void)?
+    var blobs: [UInt32: BlobResource] = [:]
+    var contexts: [UInt32: Set<UInt32>] = [:]
+    var regionOps: [RegionOp] = []
+    var regionBusy = false
+    var nextMapToken: UInt64 = 0
 
     /// Called after RESOURCE_FLUSH on the resource shown on the scanout,
     /// with the flushed rectangle in scanout coordinates.
@@ -136,29 +165,51 @@ public final class VirtioGPU2D {
     public var onCursorChange: (() -> Void)?
 
     public init(memory: GuestMemory, displayWidth: UInt32, displayHeight: UInt32,
-                scanoutCount: UInt32 = 1, limits: Limits = Limits()) {
+                scanoutCount: UInt32 = 1, limits: Limits = Limits(), blob: BlobOptions? = nil) {
         precondition(scanoutCount <= 1, "only zero or one scanout is implemented")
         self.scanoutCount = scanoutCount
+        blobOptions = blob
         self.memory = memory
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
         self.limits = limits
     }
 
-    /// `struct virtio_gpu_config`: events_read, events_clear, num_scanouts, num_capsets.
+    /// `struct virtio_gpu_config`: events_read, events_clear, num_scanouts,
+    /// num_capsets, and blob_alignment when blobs are offered.
     public var configurationSpace: [UInt8] {
         var w = GPUWriter()
         w.u32(0); w.u32(0); w.u32(scanoutCount); w.u32(0)
+        if let blobOptions { w.u32(blobOptions.alignment) }
         return w.bytes
     }
 
-    public var resourceCount: Int { resources.count }
+    /// Device feature bits to offer, besides VIRTIO_F_VERSION_1.
+    public var offeredFeatures: UInt64 {
+        guard let blobOptions else { return 0 }
+        var bits = Feature.resourceBlob | Feature.blobAlignment
+        if blobOptions.contexts { bits |= Feature.virgl }
+        return bits
+    }
+
+    /// Feature bits (`VIRTIO_GPU_F_*`).
+    public enum Feature {
+        public static let virgl: UInt64 = 1 << 0
+        public static let edid: UInt64 = 1 << 1
+        public static let resourceUUID: UInt64 = 1 << 2
+        public static let resourceBlob: UInt64 = 1 << 3
+        public static let contextInit: UInt64 = 1 << 4
+        public static let blobAlignment: UInt64 = 1 << 5
+    }
+
+    public var resourceCount: Int { resources.count + blobs.count }
     public var hostBytesInUse: Int { resourceBytes }
     public var scanoutResourceID: UInt32? { scanout?.resourceID }
 
     /// Device reset: the driver starts again from nothing, and guest memory
     /// spans from before the reset are no longer valid.
     public func reset() {
+        resetBlobs()
         resources.removeAll()
         resourceBytes = 0
         scanout = nil
@@ -167,38 +218,78 @@ public final class VirtioGPU2D {
 
     // MARK: Requests
 
-    /// Handles one control-queue request; returns the response to write.
+    /// Handles one control-queue request that is answered at once, and
+    /// returns the response. Use `handleControl(_:reply:)` when a host-visible
+    /// region is set: MAP_BLOB and UNMAP_BLOB answer later.
     public func handleControl(_ request: [UInt8]) -> [UInt8] {
+        var result: [UInt8]?
+        handleControl(request) { result = $0 }
+        guard let result else {
+            preconditionFailure("request answered later; use handleControl(_:reply:)")
+        }
+        return result
+    }
+
+    /// Handles one control-queue request. `reply` is called exactly once with
+    /// the response: before this returns, or later on the same queue once
+    /// the host-visible region has finished a map or unmap.
+    public func handleControl(_ request: [UInt8], reply: @escaping ([UInt8]) -> Void) {
         var r = GPUReader(request)
-        guard let header = try? GPUHeader(&r) else { return response(.errUnspecified, to: nil) }
+        guard let header = try? GPUHeader(&r) else { return reply(response(.errUnspecified, to: nil)) }
         guard let command = Command(rawValue: header.type) else {
-            return response(.errUnspecified, to: header)
+            return reply(response(.errUnspecified, to: header))
         }
         do {
             switch command {
-            case .getDisplayInfo:
-                return displayInfo(header)
-            case .resourceCreate2D:
-                return response(try create2D(&r), to: header)
-            case .resourceUnref:
-                return response(try unref(&r), to: header)
-            case .setScanout:
-                return response(try setScanout(&r), to: header)
-            case .resourceFlush:
-                return response(try flush(&r), to: header)
-            case .transferToHost2D:
-                return response(try transfer(&r), to: header)
-            case .resourceAttachBacking:
-                return response(try attachBacking(&r), to: header)
-            case .resourceDetachBacking:
-                return response(try detachBacking(&r), to: header)
-            case .getCapsetInfo, .getCapset, .getEDID, .updateCursor, .moveCursor:
-                // No capsets or EDID are offered; cursor commands belong on the cursor queue.
-                return response(.errUnspecified, to: header)
+            case .resourceMapBlob:
+                return try mapBlob(&r, header: header, reply: reply)
+            case .resourceUnmapBlob:
+                return try unmapBlob(&r, header: header, reply: reply)
+            default:
+                return reply(try handleImmediate(command, header: header, &r))
             }
         } catch {
             // The request was shorter than its command needs.
-            return response(.errInvalidParameter, to: header)
+            reply(response(.errInvalidParameter, to: header))
+        }
+    }
+
+    private func handleImmediate(_ command: Command, header: GPUHeader, _ r: inout GPUReader) throws -> [UInt8] {
+        switch command {
+        case .getDisplayInfo:
+            return displayInfo(header)
+        case .resourceCreate2D:
+            return response(try create2D(&r), to: header)
+        case .resourceUnref:
+            return response(try unref(&r), to: header)
+        case .setScanout:
+            return response(try setScanout(&r), to: header)
+        case .resourceFlush:
+            return response(try flush(&r), to: header)
+        case .transferToHost2D:
+            return response(try transfer(&r), to: header)
+        case .resourceAttachBacking:
+            return response(try attachBacking(&r), to: header)
+        case .resourceDetachBacking:
+            return response(try detachBacking(&r), to: header)
+        case .resourceCreateBlob:
+            return response(try createBlob(&r, header: header), to: header)
+        case .ctxCreate:
+            return response(try createContext(&r, header: header), to: header)
+        case .ctxDestroy:
+            return response(destroyContext(header), to: header)
+        case .ctxAttachResource:
+            return response(try attachToContext(&r, header: header, attach: true), to: header)
+        case .ctxDetachResource:
+            return response(try attachToContext(&r, header: header, attach: false), to: header)
+        case .resourceMapBlob, .resourceUnmapBlob:
+            preconditionFailure("handled by handleControl(_:reply:)")
+        case .getCapsetInfo, .getCapset, .getEDID, .updateCursor, .moveCursor,
+             .resourceAssignUUID, .setScanoutBlob, .resourceCreate3D,
+             .transferToHost3D, .transferFromHost3D, .submit3D:
+            // Not offered: no capsets, EDID, UUIDs, blob scanouts or
+            // renderer. Cursor commands belong on the cursor queue.
+            return response(.errUnspecified, to: header)
         }
     }
 
@@ -244,7 +335,7 @@ public final class VirtioGPU2D {
 
     private func create2D(_ r: inout GPUReader) throws -> Response {
         let id = try r.u32(), rawFormat = try r.u32(), width = try r.u32(), height = try r.u32()
-        guard id != 0, resources[id] == nil else { return .errInvalidResourceID }
+        guard id != 0, resources[id] == nil, blobs[id] == nil else { return .errInvalidResourceID }
         guard let format = Format(rawValue: rawFormat),
               width > 0, height > 0, width <= limits.maxDimension, height <= limits.maxDimension else {
             return .errInvalidParameter
@@ -259,7 +350,9 @@ public final class VirtioGPU2D {
 
     private func unref(_ r: inout GPUReader) throws -> Response {
         let id = try r.u32()
+        if blobs[id] != nil { return unrefBlob(id) }
         guard let resource = resources.removeValue(forKey: id) else { return .errInvalidResourceID }
+        detachFromContexts(id)
         resourceBytes -= resource.pixels.count
         if scanout?.resourceID == id { scanout = nil }
         return .okNoData
@@ -412,7 +505,7 @@ public final class VirtioGPU2D {
                      format: resource.format, bytes: resource.pixels)
     }
 
-    private func response(_ type: Response, to header: GPUHeader?) -> [UInt8] {
+    func response(_ type: Response, to header: GPUHeader?) -> [UInt8] {
         var w = GPUWriter()
         (header ?? GPUHeader()).writeResponse(type, into: &w)
         return w.bytes

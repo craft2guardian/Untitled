@@ -25,7 +25,7 @@ usage: hvctl <command> [options]
   detach-media <name>          Stop attaching installation media (after install)
   boot-kernel --kernel PATH [--initrd PATH] [--cmdline STR] [--cpus N]
               [--memory-mib N] [--disk PATH] [--timeout SECONDS]
-              [--probe-virtio rng,console,gpu|gpu-display] [--probe-capture PATH]
+              [--probe-virtio rng,console,gpu|gpu-blob|gpu-display] [--probe-capture PATH]
               [--gpu-snapshot PATH]
                                Boot an ARM64 kernel Image in a throwaway VM.
                                --timeout force-stops it after SECONDS.

@@ -8,6 +8,9 @@ final class ExperimentalDeviceTests: XCTestCase {
         XCTAssertEqual(try ExperimentalVirtioDevice.parseList("gpu"), [.gpu])
         XCTAssertEqual(try ExperimentalVirtioDevice.parseList("gpu-display"), [.gpuDisplay])
         XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("gpu,gpu-display"))
+        XCTAssertEqual(try ExperimentalVirtioDevice.parseList("gpu-blob"), [.gpuBlob])
+        XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("gpu,gpu-blob"))
+        XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("gpu-blob,gpu-display"))
         XCTAssertEqual(try ExperimentalVirtioDevice.parseList(""), [])
         XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("rng,vulkan"))
     }
@@ -18,5 +21,6 @@ final class ExperimentalDeviceTests: XCTestCase {
         XCTAssertEqual(ExperimentalVirtioDevice.rng.pciDeviceID, 0x1044)
         XCTAssertEqual(ExperimentalVirtioDevice.console.pciDeviceID, 0x1043)
         XCTAssertEqual(ExperimentalVirtioDevice.gpu.pciDeviceID, 0x1050)
+        XCTAssertEqual(ExperimentalVirtioDevice.gpuBlob.pciDeviceID, 0x1050)
     }
 }

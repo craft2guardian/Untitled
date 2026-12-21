@@ -14,12 +14,28 @@
 **"code object is not signed at all" / the app won't launch after copying.** Run
 `scripts/build.sh` again. Ad-hoc signatures are tied to the exact binary.
 
+## Crashes
+
+**`Fatal error: Incorrect actor executor assumption; Expected same executor as MainActor`.**
+Something called `MainActor.assumeIsolated` off the real main thread. Two
+lessons from the first boot:
+
+* Never park the main thread with `dispatchMain()` in a tool that uses the main
+  actor. Main-queue work then runs on a worker thread and every main-actor
+  assumption traps. `hvctl` runs `RunLoop.main` instead.
+* Do not assume which thread Virtualization.framework callbacks (KVO, delegate)
+  arrive on. `VZBackend.onMain` hops to the main queue when needed.
+
 ## Boot problems
 
 **Kernel boot fails immediately with a vague error.** `VZLinuxBootLoader`
-needs an uncompressed ARM64 `Image`. Run `hvctl inspect <kernel>`. For `gzip`
-or `efiZBootKernel(gzip)`, run `hvctl extract-kernel <in> <out>`. For other
+needs an uncompressed ARM64 `Image`. Run `hvctl inspect <kernel>`. For `gzip`,
+`efiZBootKernel(gzip)` or `efiZBootKernel(zstd)` (Fedora 45), run
+`hvctl extract-kernel <in> <out>`. zstd needs `brew install zstd`. For other
 zboot compressions, boot through EFI.
+
+**Console output is scrambled or has gaps.** Fixed in `ac2bb6b`. Read events
+with `VMSession.subscribe()`, never by iterating `backend.events` a second time.
 
 **No serial output.** Linux writes to the VirtIO console only with
 `console=hvc0` on the kernel command line. The Fedora installer's EFI boot

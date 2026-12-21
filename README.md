@@ -13,19 +13,19 @@ through the hypervisor.
 
 | Area | State |
 |---|---|
-| Configuration model, validation, lifecycle state machine | ✅ Implemented, unit-tested (37 tests, Linux and macOS CI) |
+| Configuration model, validation, lifecycle state machine | ✅ Implemented, unit-tested (38 tests, Linux and macOS CI) |
 | VM library (bundles, sparse disks, no-overwrite guarantees) | ✅ Implemented, tested |
 | ISO / raw disk / kernel image detection (rejects x86 media) | ✅ Implemented, tested |
-| Virtualization.framework backend (EFI, VirtIO disk/net/GPU/input/console, save/restore) | ✅ Implemented, **compiles on macOS CI**. ⏳ **not yet run against a guest** |
-| `hvctl` CLI (create, list, inspect, extract-kernel, run headless, boot-kernel) | ✅ Implemented. ⏳ boot commands need a Mac |
+| Virtualization.framework backend (EFI, VirtIO disk/net/GPU/input/console, save/restore) | ✅ **Boots Fedora 45's ARM64 kernel on an M5** (direct kernel boot, headless). ⏳ EFI, disk, display and save/restore not yet run |
+| `hvctl` CLI (create, list, inspect, extract-kernel, run headless, boot-kernel) | ✅ `boot-kernel`, `extract-kernel` (gzip/zstd) and `info` verified on the M5 |
 | SwiftUI app (dashboard, live display, console, wizard, settings, monitoring) | ✅ Implemented, compiles. ⏳ not yet exercised by hand |
 | Benchmark subsystem | ⏳ Not started |
 | Hypervisor.framework backend | ⏳ Research only (see [BACKENDS.md](Documentation/BACKENDS.md)) |
 
-**Important:** the code was written in a Linux container. The macOS parts are
-compiled and their unit tests run by GitHub Actions on an Apple-silicon macOS
-runner, but those runners cannot run nested VMs. **No guest has been booted
-yet.** The first boot needs the target MacBook (see "First boot" below).
+**First boot achieved (2026-12-21):** on the target MacBook (M5, macOS 27.3),
+`hvctl boot-kernel` started a VM in 0.13 s, and Fedora 45's own aarch64 kernel
+booted to systemd in its installer initramfs. The graphical installer (EFI
+path) and the app have not been exercised yet.
 
 ## Requirements
 
@@ -62,7 +62,7 @@ This is the smallest end-to-end check. It needs no disk and no installer.
 
 1. Download Fedora's AArch64 network-boot kernel and initrd from the official mirror. Replace `<release>` with the current Fedora release:
    `https://dl.fedoraproject.org/pub/fedora/linux/releases/<release>/Everything/aarch64/os/images/pxeboot/vmlinuz` and `initrd.img` from the same directory.
-2. Direct kernel boot needs an uncompressed `Image`:
+2. Direct kernel boot needs an uncompressed `Image`. Fedora 45's kernel is zstd-compressed, so install zstd first if needed (`brew install zstd`):
    ```bash
    build/hvctl inspect vmlinuz
    ```
@@ -73,7 +73,7 @@ This is the smallest end-to-end check. It needs no disk and no installer.
    ```bash
    build/hvctl boot-kernel --kernel Image --initrd initrd.img --cmdline "console=hvc0" --cpus 2 --memory-mib 2048
    ```
-   You should see the Linux boot log. Fedora's installer initrd then waits for its installer image, which is expected. Press `Ctrl-]` to stop (press it twice to force).
+   You should see the Linux boot log up to systemd. Fedora's installer initrd then waits for its installer image, which is expected. Press `Ctrl-]` to stop (press it twice to force).
 
 ## Installing Fedora KDE Plasma (graphical)
 

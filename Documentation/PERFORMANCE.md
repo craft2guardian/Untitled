@@ -2,8 +2,25 @@
 
 ## Status
 
-**No measurements yet.** No guest has run on the target hardware. This file
-records the method, so the first measurements are reproducible and comparable.
+First boot measurements are recorded below. The full benchmark plan has not
+been run yet.
+
+## Results
+
+### 2026-12-21: first headless kernel boot
+
+| Item | Value |
+|---|---|
+| Host | MacBook `Mac17,3`, Apple M5 (10 cores), 16 GiB, macOS 27.3 (26C5047e) |
+| HYPERVISOR | commit `ac2bb6b`, release build, ad-hoc signed |
+| Guest | Fedora 45 Everything aarch64 pxeboot kernel `7.2…fc45.aarch64` (zstd zboot, extracted to a 75 MiB `Image`) + 294 MiB installer `initrd.img` |
+| VM | 2 vCPUs, 2 GiB, direct kernel boot, `console=hvc0`, NAT, VirtIO GPU, no disk |
+| `start()` call → running | **0.134 s** (an earlier run: 0.169 s) |
+| Guest kernel → `Run /init` | 4.56 s (guest clock; includes unpacking the 294 MiB initrd) |
+| Guest → systemd 262 running | 5.58 s |
+
+One run each, so these are observations, not benchmarks. The guest then waits
+in `dracut-initqueue` for the installer image (expected, as none was given).
 
 ## What is measured today
 

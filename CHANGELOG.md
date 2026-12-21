@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Verified
+- First real boot on the target M5 (macOS 27.3): Fedora 45 aarch64 kernel to systemd in 5.6 s, VM start 0.13 s.
+
+### Fixed
+- `hvctl` crashed on start (`MainActor.assumeIsolated` trap): it parked the main thread with `dispatchMain()`. It now runs `RunLoop.main`.
+- VZ callbacks no longer assume they arrive on the main thread.
+- Scrambled console: the backend event stream had two consumers. `VMSession` is now the only one and fans out through `subscribe()` (with console replay); the VZ stream no longer drops events.
+
+### Added
+- `extract-kernel` handles zstd EFI zboot kernels (Fedora 45).
+
 ## [0.1.0] — 2026-12-21
 
 ### Added

@@ -6,7 +6,7 @@
 |---|---|---|
 | Authoring container | Ubuntu 24.04 x86_64, Swift 6.4.4 (official `swift:latest` image) | Core and monitoring build, 37 tests pass. macOS code is excluded by `#if` |
 | GitHub Actions `macos-15` | macOS 15.8.3, Xcode 16.4, Apple Swift 6.1.2, virtual Apple M1 (3 cores, 7 GiB) | Full build with `-warnings-as-errors`, 37 tests, `scripts/build.sh`, entitlement present, `hvctl create/list` |
-| Target MacBook (M5, 16 GB) | not yet available to the project | Needed for every guest-boot step |
+| Target MacBook `Mac17,3` (M5, 10 cores, 16 GB), via Remote Control | macOS 27.3 (26C5047e), Xcode 27.3, Swift 6.4.4 | `scripts/build.sh`; `hvctl info` (VZ available, 1–64 vCPUs); Fedora 45 kernel boots headless to systemd |
 
 On the CI runner `VZVirtualMachine.isSupported` is `false`, because the runner
 is itself a VM without nested virtualisation. That is expected.
@@ -69,9 +69,9 @@ in a binary launched from Xcode. Either run `scripts/build.sh` and launch
 
 ## Next engineering tasks (in order)
 
-1. **On the M5:** run `scripts/build.sh`, `build/hvctl info`, then the headless `boot-kernel` test (README). Record the start time and any errors in PERFORMANCE.md and TROUBLESHOOTING.md.
+1. ~~Headless kernel boot on the M5~~: done 2026-12-21 (PERFORMANCE.md).
 2. Boot the Fedora KDE installer in the app. Verify the display, keyboard, pointer, NAT, installation, detach-media, reboot from disk, and restart persistence.
-3. Fix whatever (1) and (2) expose. This is the first code ever run against Virtualization.framework.
+3. Fix whatever (2) exposes. The EFI boot path, disks, display and the app have not yet run.
 4. Integration tests that boot a disposable kernel or initramfs (skipped when `isSupported` is false).
 5. Benchmark subsystem (PERFORMANCE.md plan).
 6. In-app download of official Fedora images with CHECKSUM and GPG verification.

@@ -343,4 +343,11 @@ Task { @MainActor in
     }
     exit(status)
 }
-dispatchMain()
+// Keep the real main thread serving the main queue. dispatchMain() would
+// park the main thread and drain the main queue on a worker thread, which
+// breaks main-actor isolation checks (MainActor.assumeIsolated traps).
+// Virtualization.framework drives the VM on the main queue, so this matters.
+// A far-future timer keeps the run loop from returning (and spinning) when it
+// has no other sources; the process ends via exit() in the task above.
+RunLoop.main.add(Timer(timeInterval: 1e9, repeats: true) { _ in }, forMode: .default)
+while true { RunLoop.main.run() }

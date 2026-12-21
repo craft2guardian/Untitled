@@ -82,9 +82,9 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         let vm = VZVirtualMachine(configuration: output.configuration) // main queue
         vm.delegate = self
         stateObservation = vm.observe(\.state, options: [.new]) { [weak self] _, _ in
-            // Observed on macOS 27: KVO is not delivered on the main thread, so
-            // hop before touching main-actor state or reading VM properties
-            // (which must be read on the VM's queue, the main queue).
+            // Do not assume which thread KVO arrives on: hop before touching
+            // main-actor state or reading VM properties (which must be read on
+            // the VM's queue, the main queue).
             guard let backend = self else { return }
             Self.onMain { backend.syncMachineState() }
         }

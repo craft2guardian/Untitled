@@ -14,6 +14,7 @@
 - `extract-kernel` handles zstd EFI zboot kernels (Fedora 45).
 - GPU work, stage 1 (Documentation/GPU.md): experimental custom VirtIO devices on macOS 27's `VZCustomVirtioDevice` API. They are rng and console probes, enabled per run with `hvctl boot-kernel --probe-virtio rng,console` and never saved. Verified on the M5: a stock Fedora 45 kernel finds both, its log arrives through our console device, and our rng device fills its buffers.
 - GPU work, stage 2a: our own virtio-gpu device model (2D, `VirtioGPU2D`, unit-tested with hostile inputs) on the custom-device API, plus `hvctl boot-kernel --probe-virtio gpu --gpu-snapshot PNG`. Verified on the M5: Fedora's `virtio_gpu` driver runs its 1920×1200 console on it with no error responses.
+- GPU work, stage 2b: the experimental GPU is now render-only (`--probe-virtio gpu`, zero scanouts, next to the framework GPU). The display variant is kept as `gpu-display`, which `GPUFrameView` shows live in the app. Its input does not work: the framework's view forwards none without its own GPU. `hvctl boot-iso` boots an ISO in a throwaway diskless VM. The app takes experimental devices per launch for one named VM only (`-experimentalDevices gpu -experimentalVM NAME`).
 - `hvctl boot-kernel --timeout SECONDS` force-stops the throwaway VM, for unattended runs.
 
 ## [0.1.0] — 2026-12-21

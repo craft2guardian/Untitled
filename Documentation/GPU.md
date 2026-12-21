@@ -37,22 +37,18 @@ Each stage is verified on the M5 before the next one starts.
 |---|---|---|
 | 1 | Custom devices are found by a stock Fedora kernel; data moves both ways through their queues | ✅ verified 2026-12-21 (below) |
 | 2a | Our own virtio-gpu device model, 2D only, driven by the stock guest driver | ✅ verified 2026-12-21 (below) |
-| 2b | Live display of it in the app (Metal view) with our own input path (virtio-input) | not started |
-| 3 | Blob resources through a shared memory region; guest memory mappings | not started |
+| 2b | Display path decision: replace the framework's display, or render only next to it | ✅ decided 2026-12-21: **render-only** (below) |
+| 3 | Blob resources through a shared memory region; showing a render-only result through the framework's GPU in the guest | not started |
 | 4 | Venus context: virglrenderer + MoltenVK on the host | not started |
 | 5 | Fedora KDE on venus/Zink; measure against llvmpipe | not started |
 
-### Display path decision (stage 2)
+### Display path (decided in stage 2b)
 
-`VZVirtualMachineView` only shows the framework's own graphics device. A
-custom GPU therefore either:
-
-* **replaces the display path**: our Metal view, keyboard and pointer
-  forwarding, and resize handling (most work, full control), or
-* **renders only**, next to the framework's 2D scanout, copying finished
-  frames into it (less work, an extra copy per frame).
-
-The decision will be made with measurements from stage 2.
+**Render-only.** The framework's 2D GPU stays as the guest's display:
+`VZVirtualMachineView` shows it, resizes it, and feeds the USB keyboard and
+pointer. Our virtio-gpu has **no outputs**. The guest renders on it (Venus
+later) and presents through the framework's GPU. See stage 2b for why the
+other option, replacing the display path, does not work.
 
 ## Stage 1: what was built and verified
 
@@ -139,3 +135,42 @@ Results on the M5 (macOS 27.3), with the Fedora 45 pxeboot kernel 7.2.11:
 
 Not measured yet: the host CPU cost per transfer, and the latency from a
 guest flush to the screen. Both belong to stage 2b, where there is a screen.
+
+## Stage 2b: the display path
+
+### Tried: replacing the framework's display (`gpu-display`)
+
+* **Built:** `GPUFrameView` draws our scanout and the guest cursor on top of a
+  `VZVirtualMachineView`. It ignores events so that input reaches the view
+  underneath, and flushes are coalesced to one main-thread refresh at a time.
+* **Picture:** headless, through the new `hvctl boot-iso` (a throwaway VM with
+  no disk and the live ISO read-only), the Fedora KDE 45 live desktop ran
+  entirely on our GPU. In 150 s it sent 804 flushes, 644 SET_SCANOUT
+  (page flips), 10 buffers and 6 UPDATE_CURSOR, with no error responses. The
+  snapshot shows the full Plasma desktop.
+* **Input does not work.** In the app, the guest's picture appeared, but the
+  keyboard and mouse did nothing. Over the serial console, the guest still
+  had "Apple Inc. Virtual USB Keyboard" and "Virtual USB Digitizer". So the
+  framework's view forwards no input to a VM without its own graphics
+  device. There is no public API to send input another way.
+* **virtio-input is impossible on this API.** The Linux driver queries the
+  device by writing `select`/`subsel` into config space and reading back the
+  answer. `VZCustomVirtioDevice` gives no notice of config-space writes, and
+  its device-specific configuration is static.
+
+This mode remains as `--probe-virtio gpu-display`, for headless snapshots.
+
+### Chosen: render-only (`gpu`)
+
+`--probe-virtio gpu` now offers **zero scanouts**, next to the framework's GPU.
+Verified on the M5 with the live ISO:
+
+* The kernel bound both devices. The framework's is `card0`, with the
+  `Virtual-1` output and 1 scanout. Ours is `card1`/`renderD129`, and the
+  kernel printed **"KMS disabled"**, its native render-only mode.
+* The desktop, resizing and input run on the framework's path, unchanged.
+
+What this means for the next stages: a buffer rendered on our device has to
+reach the framework's GPU inside the guest. That is a copy through guest
+memory (Mesa/KWin multi-GPU, or PRIME with linear buffers). Its cost is
+measured in stage 3, before any Venus work.

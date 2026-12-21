@@ -169,6 +169,8 @@ Verified on the M5 with the live ISO:
   `Virtual-1` output and 1 scanout. Ours is `card1`/`renderD129`, and the
   kernel printed **"KMS disabled"**, its native render-only mode.
 * The desktop, resizing and input run on the framework's path, unchanged.
+* Confirmed in the app (2026-12-21): with `-experimentalDevices gpu`, the live
+  desktop shows, and keyboard and mouse work.
 
 What this means for the next stages: a buffer rendered on our device has to
 reach the framework's GPU inside the guest. That is a copy through guest

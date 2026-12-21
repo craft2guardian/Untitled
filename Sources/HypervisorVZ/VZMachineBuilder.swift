@@ -13,9 +13,14 @@ enum VZMachineBuilder {
         let serialInput: Pipe?
         /// Guest → host serial output (we read `fileHandleForReading`).
         let serialOutput: Pipe?
+        /// Experimental custom devices. The framework holds their delegates
+        /// weakly, so the backend keeps these alive with the machine.
+        var probes: [AnyObject] = []
+        var probeLogs: [CustomVirtioProbeLog] = []
     }
 
-    static func build(_ c: VMConfiguration, bundle: VMBundleContext) throws -> Output {
+    static func build(_ c: VMConfiguration, bundle: VMBundleContext,
+                      experimental: Set<ExperimentalVirtioDevice> = []) throws -> Output {
         let vz = VZVirtualMachineConfiguration()
         vz.cpuCount = c.cpuCount
         vz.memorySize = c.memoryBytes
@@ -27,7 +32,9 @@ enum VZMachineBuilder {
         vz.keyboards = [VZUSBKeyboardConfiguration()]
         vz.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
 
-        if c.devices.entropy {
+        // A custom virtio-rng probe replaces the framework's entropy device,
+        // so the guest's hwrng core is sure to read from ours.
+        if c.devices.entropy && !experimental.contains(.rng) {
             vz.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         }
         if c.devices.memoryBalloon {
@@ -65,12 +72,34 @@ enum VZMachineBuilder {
             serialOutput = output
         }
 
+        var output = Output(configuration: vz, serialInput: serialInput, serialOutput: serialOutput)
+        if !experimental.isEmpty {
+            try addExperimentalDevices(experimental, to: &output)
+        }
+
         do {
             try vz.validate()
         } catch {
             throw VMError.backend("Virtualization.framework rejected the configuration: \(error.localizedDescription)")
         }
-        return Output(configuration: vz, serialInput: serialInput, serialOutput: serialOutput)
+        return output
+    }
+
+    // MARK: Experimental custom VirtIO devices
+
+    static func addExperimentalDevices(_ devices: Set<ExperimentalVirtioDevice>, to output: inout Output) throws {
+        #if compiler(>=6.4)
+        guard #available(macOS 27, *) else {
+            throw VMError.capabilityUnavailable("custom VirtIO devices (they need macOS 27 or later)")
+        }
+        // Stable order so PCI slot assignment is the same on every boot.
+        let probes = ExperimentalVirtioDevice.allCases.filter(devices.contains).map(CustomVirtioProbe.make)
+        output.configuration.customVirtioDevices = probes.map { $0.makeConfiguration() }
+        output.probes = probes
+        output.probeLogs = probes.map(\.log)
+        #else
+        throw VMError.capabilityUnavailable("custom VirtIO devices (this build used an SDK older than macOS 27; rebuild with Xcode 27)")
+        #endif
     }
 
     // MARK: Platform

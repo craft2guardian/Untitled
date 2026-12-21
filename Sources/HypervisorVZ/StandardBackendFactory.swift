@@ -6,7 +6,13 @@ import HypervisorCore
 /// and reports itself unavailable rather than pretending.
 @MainActor
 public struct StandardBackendFactory: VMBackendFactory {
-    public init() {}
+    /// Experimental custom VirtIO devices added to every VZ machine this
+    /// factory makes. Not persisted; hvctl enables them per run.
+    public var experimentalDevices: Set<ExperimentalVirtioDevice>
+
+    public init(experimentalDevices: Set<ExperimentalVirtioDevice> = []) {
+        self.experimentalDevices = experimentalDevices
+    }
 
     public func availability(of kind: BackendKind) -> Result<Void, VMError> {
         switch kind {
@@ -33,7 +39,7 @@ public struct StandardBackendFactory: VMBackendFactory {
     public func makeBackend(kind: BackendKind) throws -> VMBackend {
         if case let .failure(error) = availability(of: kind) { throw error }
         #if canImport(Virtualization)
-        return VZBackend()
+        return VZBackend(experimentalDevices: experimentalDevices)
         #else
         throw VMError.backendUnavailable(kind, reason: "Unsupported platform.")
         #endif

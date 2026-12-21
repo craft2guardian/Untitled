@@ -24,8 +24,14 @@ usage: hvctl <command> [options]
   run <name>                   Boot a VM headless; serial console on this terminal
   detach-media <name>          Stop attaching installation media (after install)
   boot-kernel --kernel PATH [--initrd PATH] [--cmdline STR] [--cpus N]
-              [--memory-mib N] [--disk PATH]
-                               Boot an ARM64 kernel Image in a throwaway VM
+              [--memory-mib N] [--disk PATH] [--timeout SECONDS]
+              [--probe-virtio rng,console] [--probe-capture PATH]
+                               Boot an ARM64 kernel Image in a throwaway VM.
+                               --timeout force-stops it after SECONDS.
+                               --probe-virtio adds experimental custom VirtIO
+                               devices (macOS 27) and prints what they saw;
+                               --probe-capture saves what the guest wrote to
+                               the console probe.
 
 Console: when attached to a terminal, input is raw. Press Ctrl-] to detach
 (a graceful stop is requested; press Ctrl-] again to force stop).
@@ -59,7 +65,7 @@ struct CLIError: Error, CustomStringConvertible {
     init(_ d: String) { description = d }
 }
 
-func printErr(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
+func printErr(_ s: String, terminator: String = "\n") { FileHandle.standardError.write(Data((s + terminator).utf8)) }
 
 @MainActor
 func makeManager() throws -> VMManager {
@@ -232,7 +238,10 @@ func cmdBootKernel(_ args: Arguments) async throws -> Int32 {
     // Throwaway VM in a temporary registry: nothing touches the user's library.
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("hvctl-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
-    let manager = VMManager(registry: VMRegistry(rootURL: root), factory: StandardBackendFactory())
+    let probes = try args.options["probe-virtio"].map(ExperimentalVirtioDevice.parseList) ?? []
+    let timeout = try args.int("timeout").map(TimeInterval.init)
+    let manager = VMManager(registry: VMRegistry(rootURL: root),
+                            factory: StandardBackendFactory(experimentalDevices: probes))
 
     var config = VMConfiguration(
         name: "kernel-test",
@@ -255,17 +264,50 @@ func cmdBootKernel(_ args: Arguments) async throws -> Int32 {
                                           readOnly: true)]
         try manager.update(config)
     }
-    return try await runAttached(manager: manager, id: bundle.id)
+    let status = try await runAttached(manager: manager, id: bundle.id, timeout: timeout)
+    if !probes.isEmpty {
+        reportProbes(manager.session(for: bundle.id)?.backend, capturePath: args.options["probe-capture"])
+    }
+    return status
+}
+
+@MainActor
+func reportProbes(_ backend: VMBackend?, capturePath: String?) {
+    #if canImport(Virtualization)
+    guard let logs = (backend as? VZBackend)?.probeLogs, !logs.isEmpty else {
+        printErr("[hvctl] no probe devices were created")
+        return
+    }
+    for log in logs {
+        printErr(log.report(), terminator: "")
+        if log.device == .console, let path = capturePath {
+            do {
+                try log.capturedData.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
+                printErr("  captured guest output saved to \(path)")
+            } catch {
+                printErr("  could not save captured output: \(error.localizedDescription)")
+            }
+        }
+    }
+    #endif
 }
 
 // MARK: Attached console
 
 @MainActor
-func runAttached(manager: VMManager, id: UUID) async throws -> Int32 {
+func runAttached(manager: VMManager, id: UUID, timeout: TimeInterval? = nil) async throws -> Int32 {
     let begin = Date()
     try await manager.perform(.start, on: id)
     guard let session = manager.session(for: id) else { return 1 }
     printErr("[hvctl] started in \(String(format: "%.3f", Date().timeIntervalSince(begin))) s; Ctrl-] to detach")
+    if let timeout {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1e9))
+            guard manager.state(of: id).isActive else { return }
+            printErr("\r\n[hvctl] timeout after \(Int(timeout)) s: forcing stop\r")
+            do { try await manager.perform(.forceStop, on: id) } catch { printErr("[hvctl] \(error.localizedDescription)\r") }
+        }
+    }
 
     let terminal = RawTerminal()
     defer { terminal.restore() }

@@ -44,6 +44,6 @@ let package = Package(
                           dependencies: ["HypervisorCore", "HypervisorMonitoring", "HypervisorVZ"],
                           swiftSettings: legacyMode),
         .testTarget(name: "HypervisorCoreTests",
-                    dependencies: ["HypervisorCore", "HypervisorMonitoring"]),
+                    dependencies: ["HypervisorCore", "HypervisorMonitoring", "HypervisorVZ"]),
     ]
 )

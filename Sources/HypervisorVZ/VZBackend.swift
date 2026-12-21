@@ -27,8 +27,13 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
     private var lastStopError: String?
     private var saveRestoreSupported = false
     private let displayViews = NSHashTable<VZVirtualMachineView>.weakObjects()
+    private let experimentalDevices: Set<ExperimentalVirtioDevice>
+    private var probes: [AnyObject] = []
+    /// What each experimental custom device saw (empty unless enabled).
+    public private(set) var probeLogs: [CustomVirtioProbeLog] = []
 
-    public override init() {
+    public init(experimentalDevices: Set<ExperimentalVirtioDevice> = []) {
+        self.experimentalDevices = experimentalDevices
         (events, continuation) = AsyncStream.makeStream(of: VMEvent.self, bufferingPolicy: .unbounded)
         super.init()
     }
@@ -75,7 +80,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         guard Self.isSupported else {
             throw VMError.backendUnavailable(.virtualization, reason: "VZVirtualMachine.isSupported is false. Causes: the binary lacks the com.apple.security.virtualization entitlement (sign with scripts/build.sh), it runs under Rosetta, or macOS itself runs in a VM without nested virtualisation.")
         }
-        let output = try VZMachineBuilder.build(configuration, bundle: bundle)
+        let output = try VZMachineBuilder.build(configuration, bundle: bundle, experimental: experimentalDevices)
         saveRestoreSupported = (try? output.configuration.validateSaveRestoreSupport()) != nil
 
         tearDownSerial()
@@ -89,6 +94,8 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
             Self.onMain { backend.syncMachineState() }
         }
         machine = vm
+        probes = output.probes
+        probeLogs = output.probeLogs
         self.configuration = configuration
         serialInput = output.serialInput
         serialOutput = output.serialOutput

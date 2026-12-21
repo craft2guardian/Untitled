@@ -296,6 +296,9 @@ final class VirtioGPURendererTests: XCTestCase {
         XCTAssertEqual(renderer.log.last, "destroy 1")
         XCTAssertTrue(region.mapped.isEmpty)
         XCTAssertEqual(map(1, offset: 0), .errUnspecified, "its context, and memory, are gone")
+        region.completeAtOnce = true
+        XCTAssertEqual(send(request(.resourceUnmapBlob) { w in w.u32(1); w.u32(0) }), .okNoData,
+                       "the guest unmaps after destroying the context")
         XCTAssertEqual(unref(1), .okNoData)
     }
 

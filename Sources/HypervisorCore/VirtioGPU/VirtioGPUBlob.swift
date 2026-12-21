@@ -295,7 +295,12 @@ extension VirtioGPU2D {
         guard let blob = blobs[id], blob.isHostBlob else {
             return reply(response(.errInvalidResourceID, to: header))
         }
-        guard blob.mappedOffset != nil else { return reply(response(.errInvalidParameter, to: header)) }
+        guard blob.mappedOffset != nil else {
+            // The guest destroys a context before it unmaps the context's
+            // blobs; destroyContext has already taken them out of the region.
+            let contextGone = blob.inRenderer && rendererContexts[blob.context] == nil
+            return reply(response(contextGone ? .okNoData : .errInvalidParameter, to: header))
+        }
         enqueueUnmap(blob, reason: "unmapped") { [weak self] ok in
             guard let self else { return }
             reply(self.response(ok ? .okNoData : .errUnspecified, to: header))

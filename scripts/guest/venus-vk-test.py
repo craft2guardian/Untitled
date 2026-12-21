@@ -19,7 +19,7 @@ import sys
 import time
 
 os.environ.setdefault("VN_DEBUG", "init")
-os.environ.setdefault("VK_LOADER_DEBUG", "error,warn,driver")
+os.environ.setdefault("VK_LOADER_DEBUG", "error,warn")
 
 vk = C.CDLL("libvulkan.so.1")
 

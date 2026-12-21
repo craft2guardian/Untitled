@@ -43,7 +43,7 @@ Each stage is verified on the M5 before the next one starts.
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
-| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-21: on KosmicKrisp (not MoltenVK), Zink renders on the M5, verified pixels, but only up to OpenGL ES 2.0 / OpenGL 2.1 (no transform feedback). The desktop itself is not tried yet (below) |
+| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-21: on KosmicKrisp (not MoltenVK), Zink renders on the M5 with verified pixels, up to OpenGL ES 2.0 / OpenGL 2.1 only (no transform feedback). KWin composites on Zink but presents no frames: KosmicKrisp has no LINEAR render targets, so rendered buffers cannot be shared (below) |
 
 ### Display path (decided in stage 2b)
 
@@ -625,22 +625,126 @@ can discard hidden surfaces, so it probably shades only the last of the
 Host counters for run 11: 329 SUBMIT_3D, 126 fences, 19 renderer blobs
 (61,964,288 bytes), 10 contexts created and destroyed, no error lines.
 
+## Stage 5: KWin on Zink, OpenGL ES 2.0 (runs 12–17)
+
+Can KDE's compositor run on Zink with ES 2.0? KWin 6.8.1 asks for an
+ES 2.0 context and accepts it. `scripts/guest/kwin-zink-test.sh` starts
+a nested headless KWin (`kwin_wayland --virtual`, 1920×1080) in the live
+ISO with Mesa 26.3.2, once on Zink (`KWIN_RENDER_NODES=/dev/dri/renderD129`,
+`MESA_LOADER_DRIVER_OVERRIDE=zink`) and once on llvmpipe. In each it opens
+Konsole and takes Spectacle screenshots. It runs glmark2-es2-wayland as a
+client and counts the frames KWin presents (`KWIN_LOG_PERFORMANCE_DATA`).
+`scripts/guest/zink-gbm-test.py` tests the buffer path alone: it
+allocates a GBM buffer on renderD129, renders into it, exports it as a
+dma-buf and imports it again.
+
+**Result: KWin composites on Zink but shows nothing.** KWin picks
+renderD129, initialises OpenGL ES 2.0 compositing on
+"zink Vulkan 1.4(Virtio-GPU Venus (Apple M5) (MESA_KOSMICKRISP))" and
+reports it in `supportInformation`. Every frame then fails with "Failed
+to find a working output layer configuration: Rendering a layer failed".
+It presented **0 frames** in every Zink run that counted them (13, 15 and 17). Spectacle's screenshots come
+from an offscreen render, so they look normal and do not show this.
+
+Each run removed one cause and exposed the next:
+
+| Run | virglrenderer | What failed | Change |
+|---|---|---|---|
+| 12 | 0001–0007 | The host cannot import a resource that another context exported (on macOS it is a mapped pointer, not a dma-buf) | 0008: import such resources through the Metal heap behind the pointer (`VK_EXT_external_memory_metal`) |
+| 13, 14 | + 0008 | Zink turns off dma-buf import and export without `VK_EXT_queue_family_foreign`. EGL then has no `EGL_EXT_image_dma_buf_import`, KWin's dma-buf format table is empty, and glmark2's `eglInitialize` fails (0x3001) | 0009: offer the extension to the guest and turn `VK_QUEUE_FAMILY_FOREIGN_EXT` into `VK_QUEUE_FAMILY_EXTERNAL` in barriers |
+| 15 | + 0009 | Import now works (66 dma-buf formats, glmark2 starts). Export does not: `gbm_bo_get_fd` returns −1. Zink exports a shared image only if it was allocated LINEAR, or if the driver has `VK_EXT_image_drm_format_modifier` | 0010 (experimental, below): offer the extension with `DRM_FORMAT_MOD_LINEAR` only |
+| 16, 17 | + 0010 | Zink now has the extension, and KWin's Vulkan path accepts the Venus device. Export still fails | none: a host driver limit (below) |
+
+**The blocker.** A shared buffer that KWin or a client renders into
+must be a LINEAR colour attachment on the host. KosmicKrisp refuses that
+on purpose. Measured with `scripts/host/kk-linear-probe.c` on the M5, no
+format tested (B8G8R8A8, R8G8B8A8, B8G8R8A8_SRGB, A2R10G10B10,
+R16G16B16A16_SFLOAT, R8) has the colour-attachment feature with LINEAR
+tiling. With OPTIMAL tiling they all have it. A LINEAR image with colour-attachment usage returns
+`VK_ERROR_FORMAT_NOT_SUPPORTED`. The driver's source gives the reason:
+it implements input attachments as texture arrays, Vulkan ties colour
+attachments to input attachments, and Metal allows no arrays of linear
+textures (`kk_image.c`, Mesa 26.3.2).
+
+**What does work on Zink, in a nested KWin (run 15, repeated in run 17).**
+glmark2-es2-wayland renders on Zink, and `--validate` passes every scene
+it can check. Six scenes cannot be checked and report "Unknown": cel,
+ideas, jellyfish, terrain, shadow and refract. llvmpipe gives the same
+six. KWin then disconnects glmark2 with "importing the supplied dmabufs
+failed", so the timed run ends in its first scene. The glmark2 scores
+printed in those Zink runs (622, 570) are therefore **not valid
+measures**.
+
+**llvmpipe baseline (run 13), same nested KWin, 1920×1080, 4 vCPU.**
+`--validate`: the same pass and "Unknown" results as Zink.
+
+| glmark2-es2-wayland, fullscreen, no vsync | FPS | ms per frame |
+|---|---|---|
+| build (use-vbo=true) | 242 | 4.148 |
+| texture | 231 | 4.329 |
+| effect2d | 131 | 7.679 |
+| desktop | 26 | 39.811 |
+| score | 156 | |
+
+During that run, KWin on llvmpipe presented 1,497 frames in 33.8 s
+(44.2 per second) and used 26.4 s of CPU (78% of one core).
+
+**Run 16 anomaly (not explained).** With 0010, run 16 stopped after
+about 510 s. In that time, the host saw 750,480 renderer blobs of
+1,998,848 bytes each (1.5 TB in all) created, mapped, unmapped and
+freed. The last guest output before the stop was the start of the
+nested-KWin Zink test. Then `mapMemory` for a blob failed ("An unsupported
+operation") and Virtualization.framework stopped the VM with "Internal
+Virtualization error". Mapped regions never piled up: maps and unmaps
+differed by 39. The guest's output was lost because the test piped it
+through a block-buffered `grep`, which is now line-buffered. Run 17 used
+the same libraries and command with virtio-gpu command tracing
+(`TRACE=1`). It saw no churn. With KWin alone, 141 commands were queued in
+8 s, most of them the live session's own display updates. During
+glmark2 `--validate`, 1,285 were queued, and the whole run created 140
+blobs. Because
+of this run, 0010 is kept out of the default patch series.
+
+Host counters, runs 15 and 17: 700 and 652 SUBMIT_3D, 139 and 140
+renderer blobs, 14 contexts, no error lines.
+
+**The real session would need more.** This was a nested KWin. A KWin
+driving the real display renders on the display's own device (card0).
+In KWin 6.8.1's source (`findCompatibleRenderDevice`), a render node is
+paired with a display only if both are on the same PCI device. So even
+a working Zink would not be used for card0 without changes to KWin.
+This comes from reading the source; it was not tested.
+
+### Patches 0008–0010
+
+* `0008` and `0009` are in `scripts/patches/virglrenderer-1.3.0-macos`
+  and `scripts/build-kosmickrisp.sh` applies them. Applying 0001–0009 to
+  1.3.0 gives exactly the tested tree.
+* `0010` is in its `experimental/` folder, which the build script does
+  not apply. It does what it claims: Zink and KWin see
+  `VK_EXT_image_drm_format_modifier` with LINEAR. It cannot help until
+  the host driver renders to linear images, and run 16 ended as described
+  above while it was applied.
+
 ### Not yet tested
 
-* **The KDE desktop.** KWin normally needs OpenGL ES 3 or OpenGL 3.
-  Whether it runs on ES 2.0 was not tried.
-* **Composition.** KWin would also have to show frames from this
-  render-only GPU on the framework's display (card0), which refuses our
-  dma-bufs (stage 3b). It would have to copy through the CPU, about
-  0.15 ms per 1920×1200 frame (stage 3b).
-* **Stability.** No run went on for more than a few minutes. Custom
+* **Composition onto the framework's display (card0).** Even with frames,
+  they would have to be copied through the CPU, about 0.15 ms per
+  1920×1200 frame (stage 3b).
+* **Stability.** No run went on for more than about ten minutes. Custom
   border colours are an experimental option in KosmicKrisp.
 
 ### Ways forward
 
-1. **KDE on ES 2.0.** Try KWin with Zink in the live ISO, then on the
-   installed system.
-2. **Transform feedback.** GL 3 / ES 3 needs `VK_EXT_transform_feedback`
+1. **Linear render targets in KosmicKrisp.** Make LINEAR colour attachments
+   possible, with input attachments that do not use texture arrays for
+   them. This is driver work in Mesa.
+2. **Optimal images behind the LINEAR modifier.** Every user of these
+   buffers is a Venus context in the same host process with the same
+   driver. The host could therefore back LINEAR-modifier images with
+   optimal tiling. That would break CPU access to such buffers
+   (`gbm_bo_map`, mmap of the dma-buf). Untested idea.
+3. **Transform feedback.** GL 3 / ES 3 needs `VK_EXT_transform_feedback`
    in KosmicKrisp, which is upstream Mesa work, not ours.
-3. **Vulkan-only use** works now on either driver: compute and offscreen
+4. **Vulkan-only use** works now on either driver: compute and offscreen
    Vulkan programs (for example llama.cpp's Vulkan backend) run on the M5.

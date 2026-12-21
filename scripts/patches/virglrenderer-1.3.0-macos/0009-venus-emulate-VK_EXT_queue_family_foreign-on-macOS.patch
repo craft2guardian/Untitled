@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hv <hv@localhost>
+Date: Mon, 21 Dec 2026 23:34:03 +1030
+Subject: [PATCH] venus: emulate VK_EXT_queue_family_foreign on macOS
+
+Zink offers dma-buf import and export only with VK_EXT_queue_family_foreign
+as well, which KosmicKrisp and MoltenVK do not have. Advertise it to the
+guest, keep it out of vkCreateDevice when the host lacks it, and turn
+VK_QUEUE_FAMILY_FOREIGN_EXT in barriers into VK_QUEUE_FAMILY_EXTERNAL:
+memory is only shared between devices of this process.
+---
+ src/venus/vkr_command_buffer.c  | 27 ++++++++++++++++++
+ src/venus/vkr_common.h          | 50 +++++++++++++++++++++++++++++++++
+ src/venus/vkr_device.c          |  8 ++++++
+ src/venus/vkr_device.h          |  2 ++
+ src/venus/vkr_physical_device.c |  8 ++++--
+ 5 files changed, 92 insertions(+), 3 deletions(-)
+
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index 95a6be9..964c01a 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -11,6 +11,11 @@
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+ #endif
+ 
++#ifdef __APPLE__
++#define VKR_APPLE_EMULATES_FOREIGN_QUEUE(args)                                           \
++   (vkr_command_buffer_from_handle(args->commandBuffer)->device->apple_emulate_foreign_queue)
++#endif
++
+ #define VKR_CMD_CALL(cmd_name, args, ...)                                                \
+    do {                                                                                  \
+       struct vkr_command_buffer *_cmd =                                                  \
+@@ -434,6 +439,11 @@ static void
+ vkr_dispatch_vkCmdWaitEvents(UNUSED struct vn_dispatch_context *dispatch,
+                              struct vn_command_vkCmdWaitEvents *args)
+ {
++#ifdef __APPLE__
++   if (VKR_APPLE_EMULATES_FOREIGN_QUEUE(args))
++      vkr_apple_fix_barriers(args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
++                             args->imageMemoryBarrierCount, args->pImageMemoryBarriers);
++#endif
+    VKR_CMD_CALL(CmdWaitEvents, args, args->eventCount, args->pEvents, args->srcStageMask,
+                 args->dstStageMask, args->memoryBarrierCount, args->pMemoryBarriers,
+                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
+@@ -444,6 +454,11 @@ static void
+ vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCmdPipelineBarrier *args)
+ {
++#ifdef __APPLE__
++   if (VKR_APPLE_EMULATES_FOREIGN_QUEUE(args))
++      vkr_apple_fix_barriers(args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
++                             args->imageMemoryBarrierCount, args->pImageMemoryBarriers);
++#endif
+    VKR_CMD_CALL(CmdPipelineBarrier, args, args->srcStageMask, args->dstStageMask,
+                 args->dependencyFlags, args->memoryBarrierCount, args->pMemoryBarriers,
+                 args->bufferMemoryBarrierCount, args->pBufferMemoryBarriers,
+@@ -811,6 +826,10 @@ static void
+ vkr_dispatch_vkCmdPipelineBarrier2(UNUSED struct vn_dispatch_context *ctx,
+                                    struct vn_command_vkCmdPipelineBarrier2 *args)
+ {
++#ifdef __APPLE__
++   if (VKR_APPLE_EMULATES_FOREIGN_QUEUE(args))
++      vkr_apple_fix_dependency_infos(1, args->pDependencyInfo);
++#endif
+    VKR_CMD_CALL(CmdPipelineBarrier2, args, args->pDependencyInfo);
+ }
+ 
+@@ -825,6 +844,10 @@ static void
+ vkr_dispatch_vkCmdSetEvent2(UNUSED struct vn_dispatch_context *ctx,
+                             struct vn_command_vkCmdSetEvent2 *args)
+ {
++#ifdef __APPLE__
++   if (VKR_APPLE_EMULATES_FOREIGN_QUEUE(args))
++      vkr_apple_fix_dependency_infos(1, args->pDependencyInfo);
++#endif
+    VKR_CMD_CALL(CmdSetEvent2, args, args->event, args->pDependencyInfo);
+ }
+ 
+@@ -832,6 +855,10 @@ static void
+ vkr_dispatch_vkCmdWaitEvents2(UNUSED struct vn_dispatch_context *ctx,
+                               struct vn_command_vkCmdWaitEvents2 *args)
+ {
++#ifdef __APPLE__
++   if (VKR_APPLE_EMULATES_FOREIGN_QUEUE(args))
++      vkr_apple_fix_dependency_infos(args->eventCount, args->pDependencyInfos);
++#endif
+    VKR_CMD_CALL(CmdWaitEvents2, args, args->eventCount, args->pEvents,
+                 args->pDependencyInfos);
+ }
+diff --git a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+index 1786a3f..b139d3c 100644
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -261,6 +261,56 @@ vkr_apple_physical_device_has_extension(VkPhysicalDevice physical_device, const
+    return found;
+ }
+ 
++/*
++ * Zink offers dma-buf import and export only with VK_EXT_queue_family_foreign
++ * as well, which KosmicKrisp and MoltenVK lack. The guest is told it has it
++ * (vkr_physical_device_init_extensions); barriers that hand an image or
++ * buffer to or from VK_QUEUE_FAMILY_FOREIGN_EXT get VK_QUEUE_FAMILY_EXTERNAL
++ * (core since Vulkan 1.1) instead. Memory is only shared with other devices
++ * of this process (vkr_device_memory.c), which is what EXTERNAL means.
++ */
++static inline void
++vkr_apple_fix_queue_family(uint32_t *index)
++{
++   if (*index == VK_QUEUE_FAMILY_FOREIGN_EXT)
++      *index = VK_QUEUE_FAMILY_EXTERNAL;
++}
++
++static inline void
++vkr_apple_fix_barriers(uint32_t buffer_count,
++                       const VkBufferMemoryBarrier *buffers,
++                       uint32_t image_count,
++                       const VkImageMemoryBarrier *images)
++{
++   for (uint32_t i = 0; buffers && i < buffer_count; i++) {
++      VkBufferMemoryBarrier *b = (VkBufferMemoryBarrier *)&buffers[i];
++      vkr_apple_fix_queue_family(&b->srcQueueFamilyIndex);
++      vkr_apple_fix_queue_family(&b->dstQueueFamilyIndex);
++   }
++   for (uint32_t i = 0; images && i < image_count; i++) {
++      VkImageMemoryBarrier *b = (VkImageMemoryBarrier *)&images[i];
++      vkr_apple_fix_queue_family(&b->srcQueueFamilyIndex);
++      vkr_apple_fix_queue_family(&b->dstQueueFamilyIndex);
++   }
++}
++
++static inline void
++vkr_apple_fix_dependency_infos(uint32_t count, const VkDependencyInfo *infos)
++{
++   for (uint32_t d = 0; infos && d < count; d++) {
++      for (uint32_t i = 0; infos[d].pBufferMemoryBarriers && i < infos[d].bufferMemoryBarrierCount; i++) {
++         VkBufferMemoryBarrier2 *b = (VkBufferMemoryBarrier2 *)&infos[d].pBufferMemoryBarriers[i];
++         vkr_apple_fix_queue_family(&b->srcQueueFamilyIndex);
++         vkr_apple_fix_queue_family(&b->dstQueueFamilyIndex);
++      }
++      for (uint32_t i = 0; infos[d].pImageMemoryBarriers && i < infos[d].imageMemoryBarrierCount; i++) {
++         VkImageMemoryBarrier2 *b = (VkImageMemoryBarrier2 *)&infos[d].pImageMemoryBarriers[i];
++         vkr_apple_fix_queue_family(&b->srcQueueFamilyIndex);
++         vkr_apple_fix_queue_family(&b->dstQueueFamilyIndex);
++      }
++   }
++}
++
+ /*
+  * MoltenVK has no fd or dma-buf external memory. The guest is still told it
+  * has (vkr_physical_device_init_extensions), because Zink needs
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 4f1889e..8ea8603 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -135,8 +135,15 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       return;
+    }
+    uint32_t apple_count = 0;
++   const bool apple_host_foreign_queue = vkr_apple_physical_device_has_extension(
++      physical_dev->base.handle.physical_device, "VK_EXT_queue_family_foreign");
++   bool apple_emulate_foreign_queue = false;
+    for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
+       const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
++      if (!apple_host_foreign_queue && !strcmp(name, "VK_EXT_queue_family_foreign")) {
++         apple_emulate_foreign_queue = true;
++         continue;
++      }
+       if (!physical_dev->KHR_external_memory_fd && !strcmp(name, "VK_KHR_external_memory_fd"))
+          continue;
+       if (!physical_dev->EXT_external_memory_dma_buf && !strcmp(name, "VK_EXT_external_memory_dma_buf"))
+@@ -207,6 +214,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+    dev->physical_device = physical_dev;
+ #ifdef __APPLE__
++   dev->apple_emulate_foreign_queue = apple_emulate_foreign_queue;
+    if (apple_metal_memory)
+       dev->apple_get_metal_handle =
+          vkGetDeviceProcAddr(dev->base.handle.device, "vkGetMemoryMetalHandleEXT");
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 4f67985..7a63a0c 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -30,6 +30,8 @@ struct vkr_device {
+ #ifdef __APPLE__
+    /* vkGetMemoryMetalHandleEXT when VK_EXT_external_memory_metal is enabled */
+    PFN_vkVoidFunction apple_get_metal_handle;
++   /* VK_EXT_queue_family_foreign is emulated (vkr_apple_fix_barriers) */
++   bool apple_emulate_foreign_queue;
+ #endif
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 655e5d5..a0d4574 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -301,11 +301,13 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+ #ifdef __APPLE__
+    /* Emulated external memory: see vkr_apple_strip_external_memory. */
+    static const char *const emulated[] = { "VK_KHR_external_memory_fd",
+-                                           "VK_EXT_external_memory_dma_buf" };
+-   VkExtensionProperties *grown = realloc(exts, sizeof(*exts) * (advertised_count + 2));
++                                           "VK_EXT_external_memory_dma_buf",
++                                           "VK_EXT_queue_family_foreign" };
++   VkExtensionProperties *grown =
++      realloc(exts, sizeof(*exts) * (advertised_count + ARRAY_SIZE(emulated)));
+    if (grown) {
+       exts = grown;
+-      for (uint32_t e = 0; e < 2; e++) {
++      for (uint32_t e = 0; e < ARRAY_SIZE(emulated); e++) {
+          bool present = false;
+          for (uint32_t i = 0; i < advertised_count; i++)
+             present |= !strcmp(exts[i].extensionName, emulated[e]);

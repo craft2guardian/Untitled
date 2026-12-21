@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hv <hv@localhost>
+Date: Mon, 21 Dec 2026 23:58:40 +1030
+Subject: [PATCH] venus: emulate VK_EXT_image_drm_format_modifier with LINEAR
+ on macOS
+
+Zink exports a shared image (zink_resource_get_handle) only when it was
+allocated exportable, which without VK_EXT_image_drm_format_modifier
+needs PIPE_BIND_LINEAR; buffers that KWin and Wayland clients allocate
+through GBM are not. KosmicKrisp and MoltenVK lack the extension.
+
+Offer it to the guest with DRM_FORMAT_MOD_LINEAR alone, carrying the
+format's linear tiling features, and keep it out of vkCreateDevice.
+VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT with LINEAR becomes
+VK_IMAGE_TILING_LINEAR on the host. An explicit plane layout is checked
+against the host's layout for that linear image and refused with
+VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT when it differs.
+The memory plane 0 aspect becomes the color aspect, and
+vkGetImageDrmFormatModifierPropertiesEXT reports LINEAR.
+---
+ src/venus/vkr_common.h          |  64 +++++++++++++++++++
+ src/venus/vkr_device.c          |   3 +
+ src/venus/vkr_image.c           | 108 ++++++++++++++++++++++++++++++++
+ src/venus/vkr_physical_device.c |  96 +++++++++++++++++++++++++++-
+ src/venus/vkr_physical_device.h |   7 +++
+ 5 files changed, 277 insertions(+), 1 deletion(-)
+
+diff --git a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+index b139d3c..756fb18 100644
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -243,6 +243,70 @@ struct vkr_apple_memory_get_metal_handle_info {
+ typedef VkResult(VKAPI_PTR *vkr_apple_get_memory_metal_handle_fn)(
+    VkDevice device, const struct vkr_apple_memory_get_metal_handle_info *info, void **handle);
+ 
++/* Unlink every struct of the given type from the pNext chain below head. */
++static inline void
++vkr_apple_remove_struct(void *head, VkStructureType type)
++{
++   VkBaseOutStructure *prev = (VkBaseOutStructure *)head;
++   while (prev->pNext) {
++      if (prev->pNext->sType == type)
++         prev->pNext = prev->pNext->pNext;
++      else
++         prev = prev->pNext;
++   }
++}
++
++/* A pNext chain with some structs taken out for one host call, then put back. */
++#define VKR_APPLE_CHAIN_MAX 32
++struct vkr_apple_chain {
++   VkBaseOutStructure *nodes[VKR_APPLE_CHAIN_MAX];
++   VkBaseOutStructure *next[VKR_APPLE_CHAIN_MAX];
++   uint32_t count;
++};
++
++static inline void
++vkr_apple_chain_hide(struct vkr_apple_chain *chain,
++                     void *head,
++                     VkStructureType a,
++                     VkStructureType b)
++{
++   chain->count = 0;
++   for (VkBaseOutStructure *s = head; s; s = s->pNext) {
++      if (chain->count == VKR_APPLE_CHAIN_MAX) {
++         /* too long to save: leave the chain as it is */
++         chain->count = 0;
++         return;
++      }
++      chain->nodes[chain->count] = s;
++      chain->next[chain->count++] = s->pNext;
++   }
++   VkBaseOutStructure *prev = head;
++   for (uint32_t i = 1; i < chain->count; i++) {
++      if (chain->nodes[i]->sType == a || chain->nodes[i]->sType == b)
++         continue;
++      prev->pNext = chain->nodes[i];
++      prev = chain->nodes[i];
++   }
++   prev->pNext = NULL;
++}
++
++static inline void
++vkr_apple_chain_restore(const struct vkr_apple_chain *chain)
++{
++   for (uint32_t i = 0; i < chain->count; i++)
++      chain->nodes[i]->pNext = chain->next[i];
++}
++
++static inline bool
++vkr_apple_format_is_multiplanar(VkFormat format)
++{
++   /* every YCbCr format, packed ones included: none is offered with a modifier */
++   return (format >= VK_FORMAT_G8B8G8R8_422_UNORM &&
++           format <= VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM) ||
++          (format >= VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
++           format <= VK_FORMAT_G16_B16R16_2PLANE_444_UNORM);
++}
++
+ static inline bool
+ vkr_apple_physical_device_has_extension(VkPhysicalDevice physical_device, const char *name)
+ {
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 8ea8603..5972739 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -144,6 +144,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          apple_emulate_foreign_queue = true;
+          continue;
+       }
++      if (physical_dev->apple_emulate_drm_modifier &&
++          !strcmp(name, "VK_EXT_image_drm_format_modifier"))
++         continue;
+       if (!physical_dev->KHR_external_memory_fd && !strcmp(name, "VK_KHR_external_memory_fd"))
+          continue;
+       if (!physical_dev->EXT_external_memory_dma_buf && !strcmp(name, "VK_EXT_external_memory_dma_buf"))
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index 9763213..94ef7ea 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -8,6 +8,85 @@
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
+ 
++#ifdef __APPLE__
++/*
++ * VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT with DRM_FORMAT_MOD_LINEAR becomes
++ * VK_IMAGE_TILING_LINEAR (see vkr_apple_get_format_properties2). An explicit
++ * plane layout must be the one the host gives a linear image: images are
++ * shared only between devices of this process, so producer and consumer see
++ * the same host layout. With check_layout the host layout is checked on a
++ * throwaway image.
++ */
++static VkResult
++vkr_apple_fix_image_create_info(struct vkr_device *dev,
++                                VkImageCreateInfo *info,
++                                bool check_layout)
++{
++   if (!dev->physical_device->apple_emulate_drm_modifier ||
++       info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
++      return VK_SUCCESS;
++
++   const VkImageDrmFormatModifierListCreateInfoEXT *list = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++
++   bool linear = false;
++   if (list) {
++      for (uint32_t i = 0; i < list->drmFormatModifierCount; i++)
++         linear |= list->pDrmFormatModifiers[i] == 0; /* DRM_FORMAT_MOD_LINEAR */
++   }
++   VkSubresourceLayout wanted = { 0 };
++   bool have_wanted = false;
++   if (explicit_info) {
++      if (explicit_info->drmFormatModifier != 0 ||
++          explicit_info->drmFormatModifierPlaneCount != 1)
++         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      linear = true;
++      wanted = explicit_info->pPlaneLayouts[0];
++      have_wanted = true;
++   }
++   if (!linear)
++      return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++
++   info->tiling = VK_IMAGE_TILING_LINEAR;
++   vkr_apple_remove_struct(info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++   vkr_apple_remove_struct(info,
++                           VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++
++   if (check_layout && have_wanted) {
++      struct vn_device_proc_table *vk = &dev->proc_table;
++      VkDevice device = dev->base.handle.device;
++      VkImage image;
++      VkResult result = vk->CreateImage(device, info, NULL, &image);
++      if (result != VK_SUCCESS)
++         return result;
++      const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
++      VkSubresourceLayout layout;
++      vk->GetImageSubresourceLayout(device, image, &sub, &layout);
++      vk->DestroyImage(device, image, NULL);
++      if (layout.offset != wanted.offset ||
++          (wanted.rowPitch && layout.rowPitch != wanted.rowPitch)) {
++         vkr_log("linear image layout mismatch: wanted offset %llu pitch %llu, "
++                 "host offset %llu pitch %llu",
++                 (unsigned long long)wanted.offset, (unsigned long long)wanted.rowPitch,
++                 (unsigned long long)layout.offset, (unsigned long long)layout.rowPitch);
++         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      }
++   }
++   return VK_SUCCESS;
++}
++
++/* The memory plane of a single-plane DRM_FORMAT_MOD_LINEAR image is its color plane. */
++static inline void
++vkr_apple_fix_aspect(const struct vkr_device *dev, VkImageAspectFlags *mask)
++{
++   if (dev->physical_device->apple_emulate_drm_modifier &&
++       *mask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
++      *mask = VK_IMAGE_ASPECT_COLOR_BIT;
++}
++#endif
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+@@ -33,6 +112,12 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+ 
+ #ifdef __APPLE__
+    vkr_apple_strip_external_memory(args->pCreateInfo->pNext);
++   const VkResult apple_result = vkr_apple_fix_image_create_info(
++      vkr_device_from_handle(args->device), (VkImageCreateInfo *)args->pCreateInfo, true);
++   if (apple_result != VK_SUCCESS) {
++      args->ret = apple_result;
++      return;
++   }
+ #endif
+    vkr_image_create_and_add(dispatch->data, args);
+ }
+@@ -128,6 +213,9 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
++#ifdef __APPLE__
++   vkr_apple_fix_aspect(dev, &((VkImageSubresource *)args->pSubresource)->aspectMask);
++#endif
+    vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+                                  args->pLayout);
+ }
+@@ -141,6 +229,10 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
++#ifdef __APPLE__
++   vkr_apple_fix_aspect(
++      dev, &((VkImageSubresource2 *)args->pSubresource)->imageSubresource.aspectMask);
++#endif
+    vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
+                                   args->pLayout);
+ }
+@@ -154,6 +246,11 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
++#ifdef __APPLE__
++   vkr_apple_fix_image_create_info(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo, false);
++   vkr_apple_fix_aspect(
++      dev, &((VkImageSubresource2 *)args->pInfo->pSubresource)->imageSubresource.aspectMask);
++#endif
+    vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
+ }
+ 
+@@ -166,6 +263,13 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
++#ifdef __APPLE__
++   if (dev->physical_device->apple_emulate_drm_modifier) {
++      args->pProperties->drmFormatModifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++      args->ret = VK_SUCCESS;
++      return;
++   }
++#endif
+    args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
+                                                           args->pProperties);
+ }
+@@ -225,6 +329,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+ #ifdef __APPLE__
+    vkr_apple_strip_external_memory(args->pInfo->pCreateInfo->pNext);
++   vkr_apple_fix_image_create_info(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo, false);
+ #endif
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
+@@ -239,6 +344,9 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
++#ifdef __APPLE__
++   vkr_apple_fix_image_create_info(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo, false);
++#endif
+    vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
+                                               args->pSparseMemoryRequirementCount,
+                                               args->pSparseMemoryRequirements);
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index a0d4574..6671549 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -302,7 +302,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+    /* Emulated external memory: see vkr_apple_strip_external_memory. */
+    static const char *const emulated[] = { "VK_KHR_external_memory_fd",
+                                            "VK_EXT_external_memory_dma_buf",
+-                                           "VK_EXT_queue_family_foreign" };
++                                           "VK_EXT_queue_family_foreign",
++                                           "VK_EXT_image_drm_format_modifier" };
+    VkExtensionProperties *grown =
+       realloc(exts, sizeof(*exts) * (advertised_count + ARRAY_SIZE(emulated)));
+    if (grown) {
+@@ -312,6 +313,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          for (uint32_t i = 0; i < advertised_count; i++)
+             present |= !strcmp(exts[i].extensionName, emulated[e]);
+          const uint32_t spec_ver = vkr_extension_get_spec_version(emulated[e]);
++         if (!strcmp(emulated[e], "VK_EXT_image_drm_format_modifier"))
++            physical_dev->apple_emulate_drm_modifier = !present && spec_ver;
+          if (present || !spec_ver)
+             continue;
+          VkExtensionProperties *props = &exts[advertised_count++];
+@@ -713,6 +716,74 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+    }
+ }
+ 
++#ifdef __APPLE__
++/*
++ * KosmicKrisp and MoltenVK lack VK_EXT_image_drm_format_modifier, without which
++ * Zink cannot export a shared image (zink_resource_get_handle). The guest is
++ * offered DRM_FORMAT_MOD_LINEAR alone, with the format's linear tiling
++ * features, and such images are created with VK_IMAGE_TILING_LINEAR.
++ */
++static void
++vkr_apple_get_format_properties2(struct vn_physical_device_proc_table *vk,
++                                 VkPhysicalDevice physical_device,
++                                 VkFormat format,
++                                 VkFormatProperties2 *props)
++{
++   VkDrmFormatModifierPropertiesListEXT *list =
++      vkr_find_struct(props->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++   VkDrmFormatModifierPropertiesList2EXT *list2 = vkr_find_struct(
++      props->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++   VkFormatProperties3 *props3 =
++      vkr_find_struct(props->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++   VkFormatProperties3 local3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
++
++   struct vkr_apple_chain chain;
++   vkr_apple_chain_hide(&chain, props, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++                        VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++   if (list2 && !props3) {
++      local3.pNext = props->pNext;
++      props->pNext = (VkBaseOutStructure *)&local3;
++      props3 = &local3;
++   }
++   vk->GetPhysicalDeviceFormatProperties2(physical_device, format, props);
++   vkr_apple_chain_restore(&chain);
++
++   const bool linear = !vkr_apple_format_is_multiplanar(format) &&
++                       props->formatProperties.linearTilingFeatures;
++   const uint32_t offered = linear ? 1 : 0;
++   if (list) {
++      if (!list->pDrmFormatModifierProperties) {
++         list->drmFormatModifierCount = offered;
++      } else {
++         if (list->drmFormatModifierCount > offered)
++            list->drmFormatModifierCount = offered;
++         if (list->drmFormatModifierCount) {
++            list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
++               .drmFormatModifier = 0, /* DRM_FORMAT_MOD_LINEAR */
++               .drmFormatModifierPlaneCount = 1,
++               .drmFormatModifierTilingFeatures = props->formatProperties.linearTilingFeatures,
++            };
++         }
++      }
++   }
++   if (list2) {
++      if (!list2->pDrmFormatModifierProperties) {
++         list2->drmFormatModifierCount = offered;
++      } else {
++         if (list2->drmFormatModifierCount > offered)
++            list2->drmFormatModifierCount = offered;
++         if (list2->drmFormatModifierCount) {
++            list2->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierProperties2EXT){
++               .drmFormatModifier = 0, /* DRM_FORMAT_MOD_LINEAR */
++               .drmFormatModifierPlaneCount = 1,
++               .drmFormatModifierTilingFeatures = props3->linearTilingFeatures,
++            };
++         }
++      }
++   }
++}
++#endif
++
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+    UNUSED struct vn_dispatch_context *dispatch,
+@@ -723,6 +794,13 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
++#ifdef __APPLE__
++   if (physical_dev->apple_emulate_drm_modifier) {
++      vkr_apple_get_format_properties2(vk, args->physicalDevice, args->format,
++                                       args->pFormatProperties);
++      return;
++   }
++#endif
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
+ }
+@@ -738,6 +816,22 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+ #ifdef __APPLE__
++   if (physical_dev->apple_emulate_drm_modifier &&
++       args->pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
++         vkr_find_struct(args->pImageFormatInfo->pNext,
++                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++      if (!mod_info || mod_info->drmFormatModifier != 0 /* DRM_FORMAT_MOD_LINEAR */ ||
++          vkr_apple_format_is_multiplanar(args->pImageFormatInfo->format)) {
++         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++         return;
++      }
++      VkPhysicalDeviceImageFormatInfo2 *info =
++         (VkPhysicalDeviceImageFormatInfo2 *)args->pImageFormatInfo;
++      info->tiling = VK_IMAGE_TILING_LINEAR;
++      vkr_apple_remove_struct(info,
++                              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++   }
+    const VkPhysicalDeviceExternalImageFormatInfo *apple_ext_info = vkr_find_struct(
+       args->pImageFormatInfo->pNext,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index b0b6691..cc726b8 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -38,6 +38,13 @@ struct vkr_physical_device {
+    uint32_t queue_family_property_count;
+ 
+    struct list_head devices;
++
++#ifdef __APPLE__
++   /* VK_EXT_image_drm_format_modifier is emulated: DRM_FORMAT_MOD_LINEAR only,
++    * which is VK_IMAGE_TILING_LINEAR on the host (vkr_apple_fix_image_create_info).
++    */
++   bool apple_emulate_drm_modifier;
++#endif
+ };
+ VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
+ 

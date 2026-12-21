@@ -6,7 +6,9 @@
 #   Vulkan loader   Khronos Vulkan-Loader and Vulkan-Headers, to load it
 #   virglrenderer   upstream 1.3.0 with scripts/patches/virglrenderer-1.3.0-macos
 #                   (the krunkit in-process Venus context ported to 1.3.0, plus
-#                   our external-memory emulation), linked to the loader; it
+#                   our external-memory, Metal-heap import and foreign-queue
+#                   emulation; the experimental/ folder is not applied),
+#                   linked to the loader; it
 #                   goes to build/third_party/prefix-kk13. 1.3.0 is needed
 #                   because the krunkit fork's Venus protocol has no
 #                   VK_KHR_maintenance5, which Zink requires.

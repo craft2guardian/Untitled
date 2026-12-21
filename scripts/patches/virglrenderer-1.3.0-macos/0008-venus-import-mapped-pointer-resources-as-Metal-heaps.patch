@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hv <hv@localhost>
+Date: Mon, 21 Dec 2026 23:10:47 +1030
+Subject: [PATCH] venus: import mapped-pointer resources as Metal heaps on
+ macOS
+
+A blob exported from device memory on macOS is a mapped pointer, so a
+guest import of it (Zink importing a dma-buf, for example a KWin
+swapchain buffer) had no fd to import and failed. Record the exporting
+allocation's Metal heap (VK_EXT_external_memory_metal) under the pointer
+and import that heap, which works across devices in this process.
+Report the emulated handle types as importable when the host driver
+can do this.
+---
+ src/venus/vkr_common.h          |  40 ++++++++-
+ src/venus/vkr_device.c          |  10 +++
+ src/venus/vkr_device.h          |   5 ++
+ src/venus/vkr_device_memory.c   | 141 ++++++++++++++++++++++++++++++++
+ src/venus/vkr_device_memory.h   |   5 ++
+ src/venus/vkr_physical_device.c |  25 +++++-
+ 6 files changed, 222 insertions(+), 4 deletions(-)
+
+diff --git a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+index 98d6955..1786a3f 100644
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -227,12 +227,48 @@ vkr_find_struct(const void *chain, VkStructureType type)
+ }
+ 
+ #ifdef __APPLE__
++/* From vulkan_metal.h (VK_EXT_external_memory_metal), which is not bundled. */
++struct vkr_apple_import_memory_metal_handle_info {
++   VkStructureType sType; /* VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT */
++   const void *pNext;
++   VkExternalMemoryHandleTypeFlagBits handleType;
++   void *handle;
++};
++struct vkr_apple_memory_get_metal_handle_info {
++   VkStructureType sType; /* VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT */
++   const void *pNext;
++   VkDeviceMemory memory;
++   VkExternalMemoryHandleTypeFlagBits handleType;
++};
++typedef VkResult(VKAPI_PTR *vkr_apple_get_memory_metal_handle_fn)(
++   VkDevice device, const struct vkr_apple_memory_get_metal_handle_info *info, void **handle);
++
++static inline bool
++vkr_apple_physical_device_has_extension(VkPhysicalDevice physical_device, const char *name)
++{
++   uint32_t count = 0;
++   if (vkEnumerateDeviceExtensionProperties(physical_device, NULL, &count, NULL) != VK_SUCCESS)
++      return false;
++   VkExtensionProperties *props = calloc(count ? count : 1, sizeof(*props));
++   if (!props)
++      return false;
++   bool found = false;
++   if (vkEnumerateDeviceExtensionProperties(physical_device, NULL, &count, props) == VK_SUCCESS) {
++      for (uint32_t i = 0; i < count && !found; i++)
++         found = !strcmp(props[i].extensionName, name);
++   }
++   free(props);
++   return found;
++}
++
+ /*
+  * MoltenVK has no fd or dma-buf external memory. The guest is still told it
+  * has (vkr_physical_device_init_extensions), because Zink needs
+  * VK_KHR_external_memory_fd for any DRM screen. Memory the guest exports is
+- * shared through mapped pointers instead (vkr_device_memory_export_blob), so
+- * these handle types must never reach MoltenVK: they are cleared from every
++ * shared through mapped pointers instead (vkr_device_memory_export_blob), and
++ * imported as the exporter's Metal heap where the host driver can export one
++ * (VK_EXT_external_memory_metal, vkr_dispatch_vkAllocateMemory). So these
++ * handle types must never reach the host driver: they are cleared from every
+  * structure in the chain.
+  */
+ #define VKR_APPLE_EMULATED_HANDLE_TYPES                                                  \
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 93cd452..4f1889e 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -143,6 +143,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          continue;
+       apple_exts[apple_count++] = name;
+    }
++   /* Memory is shared between devices as Metal heaps (vkr_device_memory.c). */
++   const bool apple_metal_memory = vkr_apple_physical_device_has_extension(
++      physical_dev->base.handle.physical_device, "VK_EXT_external_memory_metal");
++   if (apple_metal_memory)
++      apple_exts[apple_count++] = "VK_EXT_external_memory_metal";
+    ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = apple_exts;
+    ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = apple_count;
+ #endif
+@@ -201,6 +206,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    }
+ 
+    dev->physical_device = physical_dev;
++#ifdef __APPLE__
++   if (apple_metal_memory)
++      dev->apple_get_metal_handle =
++         vkGetDeviceProcAddr(dev->base.handle.device, "vkGetMemoryMetalHandleEXT");
++#endif
+ 
+    vkr_device_init_proc_table(dev, physical_dev->api_version,
+                               args->pCreateInfo->ppEnabledExtensionNames,
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 189df6f..4f67985 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -26,6 +26,11 @@ struct vkr_device {
+ 
+    mtx_t object_mutex;
+    struct list_head objects;
++
++#ifdef __APPLE__
++   /* vkGetMemoryMetalHandleEXT when VK_EXT_external_memory_metal is enabled */
++   PFN_vkVoidFunction apple_get_metal_handle;
++#endif
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 48ce4ce..ac5f9cc 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -10,6 +10,96 @@
+ #include "vkr_device_memory_gen.h"
+ #include "vkr_physical_device.h"
+ 
++#ifdef __APPLE__
++#include "util/hash_table.h"
++#include "virgl_resource.h"
++
++/*
++ * On macOS a blob exported from device memory is a mapped pointer
++ * (VIRGL_RESOURCE_OPAQUE_HANDLE), not an fd. To let another device import
++ * it (for example Zink importing a dma-buf that it or another guest process
++ * exported), the exporting allocation's Metal heap is recorded under that
++ * pointer. An import of the resource then imports the heap
++ * (VK_EXT_external_memory_metal): the same memory, in any device of this
++ * process. The lock is held from lookup until the import has retained the
++ * heap, so the exporter cannot free it in between.
++ */
++static mtx_t vkr_apple_heaps_mutex;
++static struct hash_table *vkr_apple_heaps;
++static once_flag vkr_apple_heaps_once = ONCE_FLAG_INIT;
++
++static void
++vkr_apple_heaps_init(void)
++{
++   mtx_init(&vkr_apple_heaps_mutex, mtx_plain);
++   vkr_apple_heaps = _mesa_pointer_hash_table_create(NULL);
++}
++
++static void
++vkr_apple_heaps_lock(void)
++{
++   call_once(&vkr_apple_heaps_once, vkr_apple_heaps_init);
++   mtx_lock(&vkr_apple_heaps_mutex);
++}
++
++static void
++vkr_apple_register_export(struct vkr_device_memory *mem, void *ptr)
++{
++   if (!mem->device->apple_get_metal_handle)
++      return;
++   const struct vkr_apple_memory_get_metal_handle_info info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT,
++      .memory = mem->base.handle.device_memory,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
++   };
++   void *heap = NULL;
++   vkr_apple_get_memory_metal_handle_fn get_handle =
++      (vkr_apple_get_memory_metal_handle_fn)mem->device->apple_get_metal_handle;
++   if (get_handle(mem->device->base.handle.device, &info, &heap) != VK_SUCCESS || !heap) {
++      vkr_log("mem has no Metal heap to share");
++      return;
++   }
++   vkr_apple_heaps_lock();
++   if (vkr_apple_heaps)
++      _mesa_hash_table_insert(vkr_apple_heaps, ptr, heap);
++   mtx_unlock(&vkr_apple_heaps_mutex);
++   mem->apple_map_ptr = ptr;
++}
++
++static void
++vkr_apple_unregister_export(struct vkr_device_memory *mem)
++{
++   if (!mem->apple_map_ptr)
++      return;
++   vkr_apple_heaps_lock();
++   if (vkr_apple_heaps) {
++      struct hash_entry *entry = _mesa_hash_table_search(vkr_apple_heaps, mem->apple_map_ptr);
++      if (entry)
++         _mesa_hash_table_remove(vkr_apple_heaps, entry);
++   }
++   mtx_unlock(&vkr_apple_heaps_mutex);
++   mem->apple_map_ptr = NULL;
++}
++
++/* Returns the heap with vkr_apple_heaps_mutex held, or NULL unlocked. */
++static void *
++vkr_apple_lock_heap_for_resource(uint32_t res_id)
++{
++   struct virgl_resource *vres = virgl_resource_lookup(res_id);
++   if (!vres || vres->fd_type != VIRGL_RESOURCE_OPAQUE_HANDLE || !vres->map_ptr)
++      return NULL;
++   vkr_apple_heaps_lock();
++   struct hash_entry *entry =
++      vkr_apple_heaps ? _mesa_hash_table_search(vkr_apple_heaps, (void *)(uintptr_t)vres->map_ptr)
++                      : NULL;
++   if (!entry) {
++      mtx_unlock(&vkr_apple_heaps_mutex);
++      return NULL;
++   }
++   return entry->data;
++}
++#endif
++
+ static bool
+ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+                                    const VkImportMemoryResourceInfoMESA *res_info,
+@@ -252,6 +342,34 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
++#ifdef __APPLE__
++   /* A mapped-pointer resource is imported as its exporter's Metal heap. */
++   struct vkr_apple_import_memory_metal_handle_info apple_import_info;
++   bool apple_heaps_locked = false;
++   if (prev_of_res_info) {
++      res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
++      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (res && res->fd_type == VIRGL_RESOURCE_OPAQUE_HANDLE) {
++         void *heap = dev->apple_get_metal_handle
++                         ? vkr_apple_lock_heap_for_resource(res_info->resourceId)
++                         : NULL;
++         if (!heap) {
++            vkr_log("cannot import res_id %u: no Metal heap recorded", res_info->resourceId);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         apple_heaps_locked = true;
++         apple_import_info = (struct vkr_apple_import_memory_metal_handle_info){
++            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT,
++            .pNext = res_info->pNext,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
++            .handle = heap,
++         };
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&apple_import_info;
++         prev_of_res_info = NULL; /* handled: skip the fd translation below */
++      }
++   }
++#endif
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+       if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+@@ -370,6 +488,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    }
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
++#ifdef __APPLE__
++   /* the import has retained the heap (or failed) */
++   if (apple_heaps_locked)
++      mtx_unlock(&vkr_apple_heaps_mutex);
++#endif
+    if (!mem) {
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
+@@ -399,6 +522,7 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+ 
+ #ifdef __APPLE__
+    if (mem->exported) {
++      vkr_apple_unregister_export(mem);
+       mem->device->proc_table.UnmapMemory(mem->device->base.handle.device, mem->base.handle.device_memory);
+    }
+ #endif
+@@ -448,6 +572,21 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+       return;
+    }
+ 
++#ifdef __APPLE__
++   /* A mapped-pointer resource imports as a Metal heap into any memory type
++    * (vkr_dispatch_vkAllocateMemory). */
++   if (res->fd_type == VIRGL_RESOURCE_OPAQUE_HANDLE && dev->apple_get_metal_handle) {
++      args->pMemoryResourceProperties->memoryTypeBits =
++         (1u << dev->physical_device->memory_properties.memoryTypeCount) - 1;
++      VkMemoryResourceAllocationSizePropertiesMESA *apple_size_props =
++         vkr_find_struct(args->pMemoryResourceProperties->pNext,
++                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
++      if (apple_size_props)
++         apple_size_props->allocationSize = res->size;
++      args->ret = VK_SUCCESS;
++      return;
++   }
++#endif
+    if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+@@ -580,6 +719,8 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       vulkan_info.allocation_size = mem->allocation_size;
+       vulkan_info.memory_type_index = mem->memory_type_index;
+ 
++      if (!mem->exported)
++         vkr_apple_register_export(mem, ptr);
+       mem->exported = true;
+ 
+       *out_blob = (struct virgl_context_blob){
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 6e4e12e..62d6ffc 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -30,6 +30,11 @@ struct vkr_device_memory {
+    uint32_t memory_type_index;
+ 
+    bool exported;
++
++#ifdef __APPLE__
++   /* mapping given to the guest as the blob, while registered (vkr_device_memory.c) */
++   void *apple_map_ptr;
++#endif
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+ 
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 0fe9014..655e5d5 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -736,10 +736,28 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+ #ifdef __APPLE__
++   const VkPhysicalDeviceExternalImageFormatInfo *apple_ext_info = vkr_find_struct(
++      args->pImageFormatInfo->pNext,
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++   const VkExternalMemoryHandleTypeFlagBits apple_handle_type =
++      apple_ext_info ? apple_ext_info->handleType : 0;
+    vkr_apple_strip_external_memory(args->pImageFormatInfo->pNext);
+ #endif
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
++#ifdef __APPLE__
++   /* Images are shared like any memory (vkr_apple_strip_external_memory). */
++   VkExternalImageFormatProperties *apple_ext_props = vkr_find_struct(
++      args->pImageFormatProperties->pNext, VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++   if (args->ret == VK_SUCCESS && apple_ext_props &&
++       (apple_handle_type & VKR_APPLE_EMULATED_HANDLE_TYPES)) {
++      VkExternalMemoryProperties *props = &apple_ext_props->externalMemoryProperties;
++      props->externalMemoryFeatures =
++         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      props->exportFromImportedHandleTypes = apple_handle_type;
++      props->compatibleHandleTypes = apple_handle_type;
++   }
++#endif
+ }
+ 
+ static void
+@@ -767,14 +785,17 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+ 
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+ #ifdef __APPLE__
+-   /* Any buffer memory can be exported through its mapped pointer. Nothing
+-    * can be imported: there is no fd to import from. */
++   /* Any buffer memory can be exported through its mapped pointer, and
++    * imported as its Metal heap (vkr_dispatch_vkAllocateMemory). */
+    const VkExternalMemoryHandleTypeFlagBits handle_type =
+       args->pExternalBufferInfo->handleType;
+    if (handle_type & VKR_APPLE_EMULATED_HANDLE_TYPES) {
+       VkExternalMemoryProperties *props =
+          &args->pExternalBufferProperties->externalMemoryProperties;
+       props->externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++      if (vkr_apple_physical_device_has_extension(args->physicalDevice,
++                                                  "VK_EXT_external_memory_metal"))
++         props->externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+       props->exportFromImportedHandleTypes = handle_type;
+       props->compatibleHandleTypes = handle_type;
+       return;

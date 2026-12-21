@@ -17,6 +17,7 @@
 - GPU work, stage 2b: the experimental GPU is now render-only (`--probe-virtio gpu`, zero scanouts, next to the framework GPU). The display variant is kept as `gpu-display`, which `GPUFrameView` shows live in the app. Its input does not work: the framework's view forwards none without its own GPU. `hvctl boot-iso` boots an ISO in a throwaway diskless VM. The app takes experimental devices per launch for one named VM only (`-experimentalDevices gpu -experimentalVM NAME`).
 - GPU work, stage 3a: `--probe-virtio gpu-blob` adds blob resources, a 256 MiB host-visible shared memory region (mapped with `mapMemory`) and bare 3D contexts to the render-only GPU. Verified on the M5: the stock guest driver maps host blobs, and data moves both ways through them, confirmed by matching checksums.
 - GPU work, stage 3b: measured getting a frame from our render-only GPU to the framework's display in the guest at 1920×1200: the copy takes about 0.15 ms, and the display is paced at 60 Hz whatever the update size. Zero-copy import is refused by the guest kernel. Guest test scripts are in `scripts/guest/`.
+- GPU work, stage 4a: `scripts/build-venus-deps.sh` builds MoltenVK, libepoxy and virglrenderer (krunkit fork, Venus only) into `build/third_party`. Verified on the M5: MoltenVK reports the Apple M5 with Vulkan 1.3, and virglrenderer starts Venus and creates a Venus context (`scripts/host/`).
 - `hvctl boot-kernel --timeout SECONDS` force-stops the throwaway VM, for unattended runs.
 
 ## [0.1.0] — 2026-12-21

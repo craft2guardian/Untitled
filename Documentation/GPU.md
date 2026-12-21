@@ -40,7 +40,9 @@ Each stage is verified on the M5 before the next one starts.
 | 2b | Display path decision: replace the framework's display, or render only next to it | ✅ decided 2026-12-21: **render-only** (below) |
 | 3a | Blob resources and host memory mapped into the guest through a VirtIO shared memory region | ✅ verified 2026-12-21 (below) |
 | 3b | Cost of copying a render-only result to the framework's GPU in the guest | ✅ measured 2026-12-21: copy ≈ 1% of a frame; display paced at 60 Hz (below) |
-| 4 | Venus context: virglrenderer + MoltenVK on the host | not started |
+| 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
+| 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | not started |
+| 4c | Guest Vulkan through Venus (`vulkaninfo`, a rendering test) | not started |
 | 5 | Fedora KDE on venus/Zink; measure against llvmpipe | not started |
 
 ### Display path (decided in stage 2b)
@@ -289,3 +291,57 @@ Seen along the way: with `gpu-blob`, KWin on the live desktop opened
 `renderD129` as well as `card0` and `renderD128`. A Plasma app logged Mesa
 falling back after trying Zink and failing to load a driver. Whether the
 desktop renders differently than with plain `gpu` was not compared.
+
+## Stage 4a: the host stack
+
+### Prior art
+
+libkrun and krunkit, the VM runtime Podman uses on macOS, already run Venus
+on Apple Silicon. They use a virglrenderer fork (`slp/virglrenderer`, tag
+`0.10.4e-krunkit`, MIT) built for MoltenVK. On macOS that fork exports a
+blob's host-visible Vulkan memory as a **mapped pointer**
+(`vkMapMemory`, `virgl_renderer_resource_get_map_ptr`) instead of a dma-buf.
+libkrun then maps that pointer into the guest's host-visible region. That is
+the operation stage 3a built and verified with `mapMemory`. Upstream
+virglrenderer 1.3.0 was also checked: it builds Venus only with a render
+server process and has no macOS memory path, so the fork is used.
+
+### Build
+
+`scripts/build-venus-deps.sh` builds everything into the ignored
+`build/third_party/prefix`. Nothing is installed into Homebrew or system
+folders.
+
+| Component | Version | Source |
+|---|---|---|
+| meson, ninja | 1.11.2, 1.13.2 | pip, in a venv |
+| MoltenVK | v1.4.2 | KhronosGroup release `MoltenVK-macos.tar`, sha256 `f95765a6…c4024e` |
+| libepoxy | 1.5.10 (`c84bc94`) | github.com/anholt/libepoxy. virglrenderer requires it even without GL |
+| virglrenderer | `0.10.4e-krunkit` (`bfec2d2`) | gitlab.freedesktop.org/slp/virglrenderer, `-Dvenus=true -Drender-server=false`, no GL platforms |
+
+### Verified on the M5
+
+* `scripts/host/vk-probe.c` (MoltenVK directly): **Apple M5, Vulkan
+  1.3.357**. Memory type 1 is device-local, host-visible, host-coherent and
+  host-cached at once (unified memory), in a 16 GiB heap. It has
+  `VK_EXT_external_memory_host`, `VK_EXT_external_memory_metal`,
+  `VK_KHR_timeline_semaphore` and `VK_KHR_portability_subset`. It has no
+  `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`,
+  `VK_EXT_image_drm_format_modifier` or `VK_KHR_external_semaphore_fd`.
+* `scripts/host/venus-probe.c`: `virgl_renderer_init(VENUS | NO_VIRGL |
+  THREAD_SYNC)` succeeds in-process. The Venus capset (ID 4) is 156 bytes,
+  max version 0. A Venus context (`context_create_with_flags`) is created
+  and destroyed cleanly.
+
+### Risks for 4b and later
+
+* **No dma-buf or fd export.** Every host blob must go through the fork's
+  mapped-pointer path. Blob memory comes from MoltenVK, so its page
+  alignment has to be checked before `mapMemory` (which needs 16 KiB
+  alignment).
+* **No DRM format modifiers.** krunkit's users mostly run Vulkan compute. A
+  desktop on Zink/Venus (stage 5) may need image features MoltenVK lacks.
+  Compute and offscreen rendering come first.
+* **Packaging.** The app will need to ship and sign `libvirglrenderer`,
+  `libepoxy` and `libMoltenVK`. The Swift package must keep building
+  without them (CI), so the link has to be optional.

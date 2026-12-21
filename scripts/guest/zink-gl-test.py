@@ -58,7 +58,20 @@ egl.eglBindAPI(0x30A0)  # EGL_OPENGL_ES_API
 attributes = (C.c_int * 3)(0x3098, 3, 0x3038)  # EGL_CONTEXT_MAJOR_VERSION 3, EGL_NONE
 context = egl.eglCreateContext(display, None, None, attributes)  # EGL_KHR_no_config_context
 if not context or not egl.eglMakeCurrent(display, None, None, context):
-    fail(f"context: 0x{egl.eglGetError():x}")
+    error = egl.eglGetError()
+    # Say what the driver does offer before giving up.
+    for api, name, version in ((0x30A0, "OpenGL ES", 2), (0x30A2, "OpenGL", 1)):
+        egl.eglBindAPI(api)
+        attributes = (C.c_int * 3)(0x3098, version, 0x3038)
+        other = egl.eglCreateContext(display, None, None, attributes)
+        if other and egl.eglMakeCurrent(display, None, None, other):
+            out(f"{name} {version} context works: renderer {gl.glGetString(0x1F01).decode()}, "
+                f"version {gl.glGetString(0x1F02).decode()}, "
+                f"GLSL {(gl.glGetString(0x8B8C) or b'?').decode()}")
+            egl.eglMakeCurrent(display, None, None, None)
+        else:
+            out(f"{name} {version} context: 0x{egl.eglGetError():x}")
+    fail(f"OpenGL ES 3 context: 0x{error:x}")
 out(f"renderer {gl.glGetString(0x1F01).decode()}")
 out(f"version {gl.glGetString(0x1F02).decode()}")
 

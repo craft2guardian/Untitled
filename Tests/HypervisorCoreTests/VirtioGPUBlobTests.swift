@@ -264,7 +264,8 @@ final class VirtioGPUBlobTests: XCTestCase {
         XCTAssertEqual(createHostBlob(1, size: page), .okNoData)
         XCTAssertNil(map(1, offset: 0))
         region.completeNext()
-        weak let pages = gpu.hostPages(of: 1)
+        weak var pages: HostPages?
+        pages = gpu.hostPages(of: 1)
         XCTAssertNotNil(pages)
         XCTAssertEqual(unref(1), .okNoData)
         XCTAssertEqual(gpu.hostBytesInUse, 0)

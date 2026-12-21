@@ -36,7 +36,8 @@ Each stage is verified on the M5 before the next one starts.
 | # | Stage | Status |
 |---|---|---|
 | 1 | Custom devices are found by a stock Fedora kernel; data moves both ways through their queues | ✅ verified 2026-12-21 (below) |
-| 2 | Our own virtio-gpu, 2D only, drawn in our own Metal view with our own input path | not started |
+| 2a | Our own virtio-gpu device model, 2D only, driven by the stock guest driver | ✅ verified 2026-12-21 (below) |
+| 2b | Live display of it in the app (Metal view) with our own input path (virtio-input) | not started |
 | 3 | Blob resources through a shared memory region; guest memory mappings | not started |
 | 4 | Venus context: virglrenderer + MoltenVK on the host | not started |
 | 5 | Fedora KDE on venus/Zink; measure against llvmpipe | not started |
@@ -93,3 +94,48 @@ Results on the M5 (macOS 27.3), with the Fedora 45 pxeboot kernel 7.2.11-300.fc4
 
 Not yet exercised: shared memory regions, `guestMemoryMapping`, configuration
 updates, save/restore of custom devices. Stage 3 covers them.
+
+## Stage 2a: our own virtio-gpu (2D)
+
+The device behaviour is `Sources/HypervisorCore/VirtioGPU/VirtioGPU2D.swift`.
+It is plain Swift that works on any platform, and it is unit-tested on Linux
+with fake guest memory (`Tests/HypervisorCoreTests/VirtioGPU2DTests.swift`).
+`Sources/HypervisorVZ/CustomVirtio/VirtioGPUProbe.swift` connects it to the
+framework's queues, and reads guest pages through `guestMemoryMapping`.
+
+* **Commands:** GET_DISPLAY_INFO, RESOURCE_CREATE_2D/UNREF, ATTACH/DETACH_BACKING,
+  TRANSFER_TO_HOST_2D, SET_SCANOUT, RESOURCE_FLUSH, and the cursor queue's
+  UPDATE/MOVE_CURSOR (the cursor is recorded, not drawn yet). No optional
+  features are offered: no virgl, EDID or blob.
+* **Untrusted input:** everything the guest sends is checked. IDs, rectangles,
+  backing ranges (each must be guest RAM) and overflow are all validated, and
+  resources share a 256 MiB host memory cap. The tests cover each rejection.
+* **Replaces Apple's GPU:** when enabled, it replaces the framework's GPU,
+  because two GPUs would leave the console on whichever one probes first.
+  Apple's display view therefore shows nothing. Use `--gpu-snapshot` instead.
+
+```bash
+hvctl boot-kernel --kernel Image --initrd initrd.img --memory-mib 2048 \
+  --cmdline "console=tty0 console=hvc0" --timeout 40 \
+  --probe-virtio gpu --gpu-snapshot fb.png
+```
+
+Results on the M5 (macOS 27.3), with the Fedora 45 pxeboot kernel 7.2.11:
+
+* **Detection:** the guest's `virtio_gpu` driver bound to our device at
+  `0000:00:07.0` and reported `-virgl -edid -resource_blob -host_visible`,
+  1 scanout and 0 capsets. It created `fb0`, and fbcon switched to a
+  240×75 colour console.
+* **Traffic:** in 40 s, 434 control requests: one GET_DISPLAY_INFO, one
+  RESOURCE_CREATE_2D, one ATTACH_BACKING, three SET_SCANOUT, and 214 each of
+  TRANSFER_TO_HOST_2D and RESOURCE_FLUSH. Not one error response.
+* **Image:** the snapshot was a 1920×1200 B8G8R8X8 image of the guest's boot
+  console, with correct colours: systemd's green "OK" and red "***", ending at
+  "Job dracut-initqueue.service/start running (33s / no limit)". That is the
+  same point the boot reaches with the framework's GPU.
+* **Guest memory mapping:** guest framebuffer pages were read through
+  `VZCustomVirtioDevice.guestMemoryMapping`, so that API is now exercised.
+  Shared memory regions are not yet.
+
+Not measured yet: the host CPU cost per transfer, and the latency from a
+guest flush to the screen. Both belong to stage 2b, where there is a screen.

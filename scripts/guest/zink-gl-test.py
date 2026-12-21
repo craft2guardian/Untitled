@@ -112,7 +112,7 @@ void main() {
 }
 """
 FLAT = b"""precision mediump float;
-void main() { gl_FragColor = vec4(0.02, 0.01, 0.005, 0.1); }
+void main() { gl_FragColor = vec4(0.8, 0.4, 0.2, 0.1); }
 """
 # GLSL ES 1.00 runs on both ES 2.0 and ES 3 contexts, so both measure the same shaders.
 out(f"shaders: GLSL ES 1.00 on OpenGL ES {ES}")
@@ -198,6 +198,47 @@ def draw_heavy(frame):
 
 timed("heavy shader 1920x1080", 60, draw_heavy)
 
+
+def heavy_expected(x, y, t):
+    """The heavy shader's colour for pixel (x, y), computed on the CPU."""
+    import math
+    px, py = (x + 0.5) / 1920.0, (y + 0.5) / 1080.0
+    v = sum(math.sin(px * i + t) * math.cos(py * i - t) for i in range(64))
+    f = lambda a: a - math.floor(a)
+    return tuple(round(c * 255) for c in (f(v), f(v * 0.5), f(v * 0.25))) + (255,)
+
+
+def check(label, expected_at, points, tolerance=3):
+    """Compare read-back pixels with CPU values. A colour channel near a wrap of
+    fract() can legitimately differ by almost 255, so count channels off by
+    more than the tolerance instead of trusting a single maximum."""
+    read_frame()
+    off = 0
+    for x, y in points:
+        i = (y * W + x) * 4
+        off += sum(1 for a, b in zip(pixels[i:i + 4], expected_at(x, y)) if b is not None and abs(a - b) > tolerance)
+    out(f"{label}: {'matches the CPU' if off <= 1 else 'DOES NOT MATCH the CPU'} "
+        f"({off} of {len(points) * 4} channels off by more than {tolerance}/255)")
+
+
+# GLSL lets sin/cos lose precision for large arguments (up to about 63 rad
+# here), so the CPU comparison uses pixels near the origin, where they stay
+# under about 2 rad.
+POINTS = [(0, 0), (10, 5), (31, 17), (3, 40), (47, 2), (20, 30), (44, 44), (7, 23)]
+check("heavy shader, last frame", lambda x, y: heavy_expected(x, y, 59 * 0.01), POINTS)
+
+# Each frame read back before the next starts, so no frame can still be in flight.
+synced = []
+for frame in range(20):
+    t0 = time.perf_counter()
+    draw_heavy(frame)
+    read_frame()
+    synced.append(time.perf_counter() - t0)
+synced.sort()
+out(f"heavy shader 1920x1080, each frame read back: median {synced[10] * 1000:.2f} ms/frame "
+    f"(includes one glReadPixels)")
+check("heavy shader, synced run", lambda x, y: heavy_expected(x, y, 19 * 0.01), POINTS)
+
 # 3. Fill rate: 20 blended full-screen layers per frame.
 flat = program(FLAT)
 gl.glUseProgram(flat)
@@ -211,6 +252,17 @@ def draw_layers(_):
 
 
 timed("20 blended layers 1920x1080", 30, draw_layers)
+
+# One frame of 20 layers over black, against the same blend done in 8-bit steps.
+gl.glClearColor(0.0, 0.0, 0.0, 1.0)
+gl.glClear(0x4000)  # COLOR_BUFFER_BIT
+draw_layers(0)
+# Blending may round to 8 bits after each layer or keep more, so compare with the
+# exact sum and allow the drift 20 rounded steps can add up to.
+keep = 0.9 ** 20
+value = tuple(round(c * 0.1 * (1 - keep) / 0.1 * 255) for c in (0.8, 0.4, 0.2))
+alpha = round((0.1 * 0.1 * (1 - keep) / 0.1 + keep) * 255)  # alpha blends too, from 1.0
+check("20 blended layers over black", lambda x, y: value + (alpha,), POINTS, tolerance=6)
 gl.glDisable(0x0BE2)
 
 # 4. Readback of a full frame (what a CPU copy to another GPU costs).

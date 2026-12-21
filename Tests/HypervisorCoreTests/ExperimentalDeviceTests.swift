@@ -11,6 +11,8 @@ final class ExperimentalDeviceTests: XCTestCase {
         XCTAssertEqual(try ExperimentalVirtioDevice.parseList("gpu-blob"), [.gpuBlob])
         XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("gpu,gpu-blob"))
         XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("gpu-blob,gpu-display"))
+        XCTAssertEqual(try ExperimentalVirtioDevice.parseList("gpu-venus"), [.gpuVenus])
+        XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("gpu-venus,gpu"))
         XCTAssertEqual(try ExperimentalVirtioDevice.parseList(""), [])
         XCTAssertThrowsError(try ExperimentalVirtioDevice.parseList("rng,vulkan"))
     }

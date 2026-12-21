@@ -9,6 +9,8 @@
 //                         Builds and is unit-tested on Linux as well as macOS.
 //   HypervisorMonitoring  Host metrics (memory pressure, VZ process footprint).
 //   HypervisorVZ          Production backend on Apple's Virtualization.framework.
+//   CVirglShim            Loads virglrenderer at run time (dlopen) for the
+//                         experimental gpu-venus device; nothing links it.
 //   hvctl                 Command-line tool: create/list VMs, inspect images, boot
 //                         headless VMs with a serial console.
 //   HypervisorApp         SwiftUI application (macOS only).
@@ -34,8 +36,9 @@ let package = Package(
         .target(name: "HypervisorMonitoring",
                 dependencies: ["HypervisorCore"],
                 swiftSettings: legacyMode),
+        .target(name: "CVirglShim"),
         .target(name: "HypervisorVZ",
-                dependencies: ["HypervisorCore"],
+                dependencies: ["HypervisorCore", "CVirglShim"],
                 swiftSettings: legacyMode),
         .executableTarget(name: "hvctl",
                           dependencies: ["HypervisorCore", "HypervisorMonitoring", "HypervisorVZ"],

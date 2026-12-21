@@ -34,11 +34,12 @@ final class VZHostVisibleRegion: HostVisibleRegion {
 
     var size: UInt64 { region.size }
 
-    func map(_ pages: HostPages, offset: UInt64, completion: @escaping (Bool) -> Void) {
+    func map(_ memory: HostMemory, offset: UInt64, completion: @escaping (Bool) -> Void) {
         let start = DispatchTime.now().uptimeNanoseconds
-        region.mapMemory(pages.base, atOffset: offset, size: UInt64(pages.size)) { [log] error in
-            // `pages` stays alive in the model until the matching unmap is done.
-            if let error { log.note("mapMemory at \(offset) (\(pages.size) bytes) failed: \(error.localizedDescription)") }
+        let size = memory.size
+        region.mapMemory(memory.base, atOffset: offset, size: UInt64(size)) { [log] error in
+            // `memory` stays alive in the model until the matching unmap is done.
+            if let error { log.note("mapMemory at \(offset) (\(size) bytes) failed: \(error.localizedDescription)") }
             log.add("region maps")
             log.add("region map µs", Int((DispatchTime.now().uptimeNanoseconds - start) / 1000))
             completion(error == nil)
@@ -54,18 +55,24 @@ final class VZHostVisibleRegion: HostVisibleRegion {
     }
 }
 
-/// Our own virtio-gpu (Documentation/GPU.md, stages 2 and 3). The device
-/// behaviour lives in `VirtioGPU2D` and VirtioGPUBlob.swift (portable,
-/// unit-tested); this class connects it to the framework's queues, guest
-/// memory and shared memory region.
+/// Our own virtio-gpu (Documentation/GPU.md, stages 2 to 4). The device
+/// behaviour lives in `VirtioGPU2D`, VirtioGPUBlob.swift and
+/// VirtioGPURenderer.swift (portable, unit-tested); this class connects it to
+/// the framework's queues, guest memory and shared memory region, and for
+/// `gpu-venus` to virglrenderer.
 ///
 /// Queue 0 is the control queue, queue 1 the cursor queue. `gpu` and
 /// `gpu-display` offer no optional features (2D commands only); `gpu-blob`
-/// offers blob resources and bare 3D contexts.
+/// offers blob resources and bare 3D contexts; `gpu-venus` adds the Venus
+/// capset and CONTEXT_INIT.
 @available(macOS 27, *)
 final class VirtioGPUProbe: CustomVirtioProbe {
     static let hostVisibleRegionID: UInt8 = 1
-    static let hostVisibleSize: UInt64 = 256 << 20
+    /// Guest-visible window for mapped blobs. Venus maps every host-visible
+    /// Vulkan allocation the guest makes into it.
+    static func hostVisibleSize(_ kind: ExperimentalVirtioDevice) -> UInt64 {
+        kind == .gpuVenus ? 4 << 30 : 256 << 20
+    }
 
     private let memory = VZGuestMemory()
     private let gpu: VirtioGPU2D
@@ -78,12 +85,32 @@ final class VirtioGPUProbe: CustomVirtioProbe {
     init(_ kind: ExperimentalVirtioDevice, display: DisplayConfiguration) {
         precondition(kind.isGPU)
         let pageSize = UInt32(getpagesize())
+        var blob: VirtioGPU2D.BlobOptions?
+        var renderer: VirglRenderer?
+        var loadError: String?
+        switch kind {
+        case .gpuBlob:
+            blob = .init(alignment: pageSize, contexts: true, stamp: true)
+        case .gpuVenus:
+            blob = .init(alignment: pageSize, contexts: true)
+            do { renderer = try VirglRenderer.load() } catch { loadError = "\(error)" }
+        default:
+            break
+        }
         gpu = VirtioGPU2D(memory: memory,
                           displayWidth: UInt32(clamping: display.widthPixels),
                           displayHeight: UInt32(clamping: display.heightPixels),
                           scanoutCount: kind == .gpuDisplay ? 1 : 0,
-                          blob: kind == .gpuBlob ? .init(alignment: pageSize, contexts: true, stamp: true) : nil)
+                          blob: blob, renderer: renderer)
         super.init(kind)
+        if let renderer {
+            renderer.queue = deviceQueue
+            renderer.log = log
+            let capsets = renderer.capsets.map { "id \($0.id) v\($0.maxVersion) \($0.maxSize) bytes" }
+            log.note("virglrenderer loaded from \(VirglRenderer.libraryPath); capsets: \(capsets.joined(separator: ", "))")
+        } else if let loadError {
+            log.note("virglrenderer unavailable, offering blobs only: \(loadError)")
+        }
         gpu.onFlush = { [unowned self] _ in
             log.add("scanout flushes")
             changeHandler?()
@@ -103,9 +130,10 @@ final class VirtioGPUProbe: CustomVirtioProbe {
             c.optionalFeatures.subset1 |= UInt32(truncatingIfNeeded: features >> 32)
         }
         if gpu.blobOptions != nil {
+            let size = Self.hostVisibleSize(log.device)
             c.sharedMemoryRegions = [VZVirtioSharedMemoryRegionConfiguration(regionID: Self.hostVisibleRegionID,
-                                                                             size: Self.hostVisibleSize)]
-            log.note("offering features 0x\(String(features, radix: 16)), host-visible region \(Self.hostVisibleSize >> 20) MiB, "
+                                                                             size: size)]
+            log.note("offering features 0x\(String(features, radix: 16)), host-visible region \(size >> 20) MiB, "
                      + "blob alignment \(getpagesize()); framework allows \(VZCustomVirtioDeviceConfiguration.maximumAllowedSharedMemoryRegionCount) regions")
         }
     }

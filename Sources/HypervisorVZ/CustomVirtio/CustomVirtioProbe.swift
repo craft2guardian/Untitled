@@ -32,6 +32,11 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
     /// the guest left in each blob. The guest's Mesa may try virgl on it and
     /// fall back to software, as there are no capsets.
     case gpuBlob = "gpu-blob"
+    /// Render-only virtio-gpu backed by virglrenderer with Venus: the
+    /// guest's Vulkan runs on the host GPU through MoltenVK (stage 4). Needs
+    /// the library from scripts/build-venus-deps.sh (or the path in
+    /// HYPERVISOR_VIRGL_LIBRARY); without it the device offers blobs only.
+    case gpuVenus = "gpu-venus"
 
     /// The virtio-gpu variants; a VM has at most one.
     public var isGPU: Bool { virtioDeviceID == 16 }
@@ -44,7 +49,7 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
         switch self {
         case .rng: 4
         case .console: 3
-        case .gpu, .gpuDisplay, .gpuBlob: 16
+        case .gpu, .gpuDisplay, .gpuBlob, .gpuVenus: 16
         }
     }
 
@@ -69,7 +74,7 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
             result.insert(device)
         }
         if result.filter(\.isGPU).count > 1 {
-            throw ParseError(description: "Choose one of gpu (render-only), gpu-blob and gpu-display.")
+            throw ParseError(description: "Choose one of gpu (render-only), gpu-blob, gpu-venus and gpu-display.")
         }
         return result
     }
@@ -156,7 +161,7 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
         switch kind {
         case .rng: VirtioRNGProbe(kind)
         case .console: VirtioConsoleProbe(kind)
-        case .gpu, .gpuDisplay, .gpuBlob: VirtioGPUProbe(kind, display: display)
+        case .gpu, .gpuDisplay, .gpuBlob, .gpuVenus: VirtioGPUProbe(kind, display: display)
         }
     }
 

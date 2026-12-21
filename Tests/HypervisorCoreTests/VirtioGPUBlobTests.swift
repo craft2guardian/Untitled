@@ -14,16 +14,16 @@ final class FakeRegion: HostVisibleRegion {
     var completeAtOnce = true
     var fail = false
     var log: [Op] = []
-    /// Pages mapped now, by offset.
-    var mapped: [UInt64: HostPages] = [:]
+    /// Memory mapped now, by offset.
+    var mapped: [UInt64: HostMemory] = [:]
     private var pending: [() -> Void] = []
 
     init(size: UInt64) { self.size = size }
 
-    func map(_ pages: HostPages, offset: UInt64, completion: @escaping (Bool) -> Void) {
-        log.append(.map(offset, pages.size))
+    func map(_ memory: HostMemory, offset: UInt64, completion: @escaping (Bool) -> Void) {
+        log.append(.map(offset, memory.size))
         run {
-            if !self.fail { self.mapped[offset] = pages }
+            if !self.fail { self.mapped[offset] = memory }
             completion(!self.fail)
         }
     }
@@ -322,7 +322,8 @@ final class VirtioGPUBlobTests: XCTestCase {
         XCTAssertEqual(createContext(1), .errUnspecified)
         XCTAssertEqual(createHostBlob(1, size: page), .errUnspecified)
         XCTAssertEqual(map(1, offset: 0), .errInvalidResourceID)
-        XCTAssertEqual(send(request(.submit3D, context: 1)), .errUnspecified)
+        XCTAssertEqual(send(request(.submit3D, context: 1) { w in w.u32(0); w.u32(0) }), .errInvalidContextID)
+        XCTAssertEqual(send(request(.getCapsetInfo) { w in w.u32(0); w.u32(0) }), .errInvalidParameter)
     }
 
     func testTruncatedBlobRequests() {

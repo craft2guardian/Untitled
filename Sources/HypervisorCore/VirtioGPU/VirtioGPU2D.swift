@@ -46,6 +46,8 @@ public final class VirtioGPU2D {
     public enum Response: UInt32 {
         case okNoData = 0x1100
         case okDisplayInfo = 0x1101
+        case okCapsetInfo = 0x1102
+        case okCapset = 0x1103
         case okMapInfo = 0x1106
         case errUnspecified = 0x1200
         case errOutOfMemory = 0x1201
@@ -157,6 +159,18 @@ public final class VirtioGPU2D {
     var regionOps: [RegionOp] = []
     var regionBusy = false
     var nextMapToken: UInt64 = 0
+    /// Guest blob IDs whose renderer resource is released once an unmap
+    /// finishes; they cannot be created again until then.
+    var releasingResources: Set<UInt32> = []
+
+    // Renderer state (VirtioGPURenderer.swift).
+    /// Nil when no 3D renderer is attached.
+    public let renderer: Renderer3D?
+    /// Guest context ID to renderer context ID, and back.
+    var rendererContexts: [UInt32: UInt32] = [:]
+    var rendererContextOwners: [UInt32: UInt32] = [:]
+    var nextRendererContext: UInt32 = 0
+    var pendingFences: [FenceWait] = []
 
     /// Called after RESOURCE_FLUSH on the resource shown on the scanout,
     /// with the flushed rectangle in scanout coordinates.
@@ -165,21 +179,28 @@ public final class VirtioGPU2D {
     public var onCursorChange: (() -> Void)?
 
     public init(memory: GuestMemory, displayWidth: UInt32, displayHeight: UInt32,
-                scanoutCount: UInt32 = 1, limits: Limits = Limits(), blob: BlobOptions? = nil) {
+                scanoutCount: UInt32 = 1, limits: Limits = Limits(), blob: BlobOptions? = nil,
+                renderer: Renderer3D? = nil) {
         precondition(scanoutCount <= 1, "only zero or one scanout is implemented")
+        precondition(renderer == nil || blob?.contexts == true, "a renderer needs blobs with contexts")
         self.scanoutCount = scanoutCount
         blobOptions = blob
+        self.renderer = renderer
         self.memory = memory
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
         self.limits = limits
+        // The renderer calls this on the device queue.
+        renderer?.onContextFence = { [weak self] context, ring, fenceID in
+            self?.contextFenceSignaled(rendererContext: context, ring: ring, fenceID: fenceID)
+        }
     }
 
     /// `struct virtio_gpu_config`: events_read, events_clear, num_scanouts,
     /// num_capsets, and blob_alignment when blobs are offered.
     public var configurationSpace: [UInt8] {
         var w = GPUWriter()
-        w.u32(0); w.u32(0); w.u32(scanoutCount); w.u32(0)
+        w.u32(0); w.u32(0); w.u32(scanoutCount); w.u32(UInt32(renderer?.capsets.count ?? 0))
         if let blobOptions { w.u32(blobOptions.alignment) }
         return w.bytes
     }
@@ -189,6 +210,7 @@ public final class VirtioGPU2D {
         guard let blobOptions else { return 0 }
         var bits = Feature.resourceBlob | Feature.blobAlignment
         if blobOptions.contexts { bits |= Feature.virgl }
+        if renderer != nil { bits |= Feature.contextInit }
         return bits
     }
 
@@ -245,8 +267,12 @@ public final class VirtioGPU2D {
                 return try mapBlob(&r, header: header, reply: reply)
             case .resourceUnmapBlob:
                 return try unmapBlob(&r, header: header, reply: reply)
+            case .resourceUnref:
+                let id = try r.u32()
+                if blobs[id] != nil { return unrefBlob(id, header: header, reply: reply) }
+                return reply(response(unref2D(id), to: header))
             default:
-                return reply(try handleImmediate(command, header: header, &r))
+                return deliver(try handleImmediate(command, header: header, &r), header: header, reply: reply)
             }
         } catch {
             // The request was shorter than its command needs.
@@ -260,8 +286,6 @@ public final class VirtioGPU2D {
             return displayInfo(header)
         case .resourceCreate2D:
             return response(try create2D(&r), to: header)
-        case .resourceUnref:
-            return response(try unref(&r), to: header)
         case .setScanout:
             return response(try setScanout(&r), to: header)
         case .resourceFlush:
@@ -282,13 +306,19 @@ public final class VirtioGPU2D {
             return response(try attachToContext(&r, header: header, attach: true), to: header)
         case .ctxDetachResource:
             return response(try attachToContext(&r, header: header, attach: false), to: header)
-        case .resourceMapBlob, .resourceUnmapBlob:
+        case .getCapsetInfo:
+            return try capsetInfo(&r, header: header)
+        case .getCapset:
+            return try capsetData(&r, header: header)
+        case .submit3D:
+            return response(try submit3D(&r, header: header), to: header)
+        case .resourceMapBlob, .resourceUnmapBlob, .resourceUnref:
             preconditionFailure("handled by handleControl(_:reply:)")
-        case .getCapsetInfo, .getCapset, .getEDID, .updateCursor, .moveCursor,
-             .resourceAssignUUID, .setScanoutBlob, .resourceCreate3D,
-             .transferToHost3D, .transferFromHost3D, .submit3D:
-            // Not offered: no capsets, EDID, UUIDs, blob scanouts or
-            // renderer. Cursor commands belong on the cursor queue.
+        case .getEDID, .updateCursor, .moveCursor, .resourceAssignUUID, .setScanoutBlob,
+             .resourceCreate3D, .transferToHost3D, .transferFromHost3D:
+            // Not offered: no EDID, UUIDs, blob scanouts or virgl (Venus
+            // uses blobs, not 3D resources). Cursor commands belong on the
+            // cursor queue.
             return response(.errUnspecified, to: header)
         }
     }
@@ -348,9 +378,7 @@ public final class VirtioGPU2D {
         return .okNoData
     }
 
-    private func unref(_ r: inout GPUReader) throws -> Response {
-        let id = try r.u32()
-        if blobs[id] != nil { return unrefBlob(id) }
+    private func unref2D(_ id: UInt32) -> Response {
         guard let resource = resources.removeValue(forKey: id) else { return .errInvalidResourceID }
         detachFromContexts(id)
         resourceBytes -= resource.pixels.count
@@ -534,11 +562,11 @@ struct GPUHeader {
         try r.skip(3)
     }
 
-    /// Responses echo the fence so the driver can signal it.
+    /// Responses echo the fence (and its ring) so the driver can signal it.
     func writeResponse(_ response: VirtioGPU2D.Response, into w: inout GPUWriter) {
         let fenced = flags & Self.fenceFlag != 0
         w.u32(response.rawValue)
-        w.u32(fenced ? Self.fenceFlag : 0)
+        w.u32(fenced ? flags & (Self.fenceFlag | VirtioGPU2D.ringIndexFlag) : 0)
         w.u64(fenced ? fenceID : 0)
         w.u32(contextID)
         w.u8(fenced ? ringIndex : 0)
@@ -569,6 +597,12 @@ struct GPUReader {
     mutating func u64() throws -> UInt64 {
         let low = try u32(), high = try u32()
         return UInt64(low) | UInt64(high) << 32
+    }
+
+    mutating func bytes(_ n: Int) throws -> [UInt8] {
+        guard n >= 0, bytes.count - offset >= n else { throw Truncated() }
+        defer { offset += n }
+        return Array(bytes[offset..<offset + n])
     }
 
     mutating func skip(_ n: Int) throws {

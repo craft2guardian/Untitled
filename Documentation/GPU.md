@@ -41,8 +41,8 @@ Each stage is verified on the M5 before the next one starts.
 | 3a | Blob resources and host memory mapped into the guest through a VirtIO shared memory region | ✅ verified 2026-12-21 (below) |
 | 3b | Cost of copying a render-only result to the framework's GPU in the guest | ✅ measured 2026-12-21: copy ≈ 1% of a frame; display paced at 60 Hz (below) |
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
-| 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | not started |
-| 4c | Guest Vulkan through Venus (`vulkaninfo`, a rendering test) | not started |
+| 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
+| 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
 | 5 | Fedora KDE on venus/Zink; measure against llvmpipe | not started |
 
 ### Display path (decided in stage 2b)
@@ -345,3 +345,69 @@ folders.
 * **Packaging.** The app will need to ship and sign `libvirglrenderer`,
   `libepoxy` and `libMoltenVK`. The Swift package must keep building
   without them (CI), so the link has to be optional.
+
+## Stage 4b/4c: guest Vulkan on the host GPU (`gpu-venus`)
+
+`--probe-virtio gpu-venus` is the render-only GPU with a 3D renderer behind
+it. The device model (`VirtioGPU2D` with a `Renderer3D`,
+`Sources/HypervisorCore/VirtioGPU/VirtioGPURenderer.swift`) adds:
+
+* the Venus capset (`num_capsets` 1, GET_CAPSET_INFO, GET_CAPSET) and the
+  CONTEXT_INIT feature;
+* contexts created with a capset. Every guest context gets a fresh renderer
+  context ID, so work queued for a destroyed context can never hit a new one
+  that reuses the guest's ID;
+* SUBMIT_3D, and fences. A fenced command in a renderer context is answered
+  only when the renderer signals that fence on its ring (INFO_RING_IDX). A
+  later fence on a ring answers the earlier ones.
+* host blobs whose memory is the renderer's (a host pointer from
+  `virgl_renderer_resource_get_map_ptr`). The pointer is checked for 16 KiB
+  alignment before `mapMemory`. A renderer blob, or a context, is released
+  only after its memory is out of the host-visible region. The region is
+  4 GiB for this device.
+
+On the host, `VirglRenderer` (HypervisorVZ) opens `libvirglrenderer` with
+`dlopen` through a small C shim (`Sources/CVirglShim`). Nothing links it,
+so the package builds without it. The library path is
+`HYPERVISOR_VIRGL_LIBRARY`, or `build/third_party/prefix/lib/libvirglrenderer.dylib`
+under the current directory. Without it, the device offers blobs only and
+says why in the report. virglrenderer runs Venus only (`VENUS | NO_VIRGL |
+THREAD_SYNC | ASYNC_FENCE_CB`), and fences arrive on its threads and are
+moved to the device queue.
+
+### Guest requirement: Mesa 26.3 or later
+
+The device reports a blob alignment of 16 KiB (the host page size). The
+guest kernel refuses blobs whose size is not a multiple of it. Mesa 26.2.3,
+on the Fedora 45 live ISO, does not read the alignment: it asks for a
+128 KiB + 260 byte ring, gets EINVAL, and `vkCreateInstance` fails with
+`VK_ERROR_OUT_OF_HOST_MEMORY`. Mesa 26.3 rounds blob sizes up ("venus: honor
+the virtio-gpu blob alignment", Mesa MR 44783). Fedora 45 updates ship Mesa
+26.3.2, so an updated Fedora 45 needs no changes. The test below ran
+`dnf upgrade mesa-vulkan-drivers` in the live session first.
+
+### Verified on the M5 (live ISO, 2026-12-21)
+
+`scripts/guest/venus-vk-test.py` (Python ctypes and the system Vulkan
+loader) in the Fedora 45 live session, Mesa 26.3.2, 4 vCPU, 4 GiB:
+
+* Vulkan devices: **Virtio-GPU Venus (Apple M5)**, integrated, API 1.1.357
+  as reported to this instance, and llvmpipe. Venus shows one 16 GiB heap and
+  the same three memory types as MoltenVK on the host (type 1: device-local,
+  host-visible, coherent, cached).
+* Device created in 4.7 ms. 64 MiB of host-visible memory allocated and
+  mapped in 0.5 ms.
+* `vkCmdFillBuffer` over 64 MiB, run on the M5 GPU: the guest reads the
+  buffer back through its mapping and **every word is correct**. The first
+  fill took 10.15 ms. Over 20 fills the median was 1.56 ms (43 GB/s,
+  including submit and fence wait), and every fill's value was visible to
+  the guest.
+* Empty submit + fence wait round trip: median 73 µs, p90 92 µs (200 runs).
+* Guest CPU on the mapped memory: write 48.1 GB/s, read 4.6 GB/s.
+* Host report: 469 SUBMIT_3D, 223 fences signaled, 4 renderer blobs (73 MiB)
+  mapped and unmapped, 9 contexts created and destroyed, **no error
+  responses**.
+
+Not yet tested: graphics pipelines and compute shaders (stage 5 starts
+with them), and whether Zink on Venus can run the desktop.
+

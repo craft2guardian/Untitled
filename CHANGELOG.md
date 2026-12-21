@@ -18,6 +18,7 @@
 - GPU work, stage 3a: `--probe-virtio gpu-blob` adds blob resources, a 256 MiB host-visible shared memory region (mapped with `mapMemory`) and bare 3D contexts to the render-only GPU. Verified on the M5: the stock guest driver maps host blobs, and data moves both ways through them, confirmed by matching checksums.
 - GPU work, stage 3b: measured getting a frame from our render-only GPU to the framework's display in the guest at 1920×1200: the copy takes about 0.15 ms, and the display is paced at 60 Hz whatever the update size. Zero-copy import is refused by the guest kernel. Guest test scripts are in `scripts/guest/`.
 - GPU work, stage 4a: `scripts/build-venus-deps.sh` builds MoltenVK, libepoxy and virglrenderer (krunkit fork, Venus only) into `build/third_party`. Verified on the M5: MoltenVK reports the Apple M5 with Vulkan 1.3, and virglrenderer starts Venus and creates a Venus context (`scripts/host/`).
+- GPU work, stages 4b and 4c: `--probe-virtio gpu-venus` connects our virtio-gpu to virglrenderer (Venus), which is loaded at run time. It adds capsets, CONTEXT_INIT, SUBMIT_3D, fenced replies and renderer-backed host blobs. Verified on the M5: guest Vulkan (Mesa 26.3.2) finds "Virtio-GPU Venus (Apple M5)". A 64 MiB GPU fill reads back correctly in the guest (median 1.56 ms). The submit-to-fence round trip is 73 µs. The guest needs Mesa 26.3 or later (blob alignment).
 - `hvctl boot-kernel --timeout SECONDS` force-stops the throwaway VM, for unattended runs.
 
 ## [0.1.0] — 2026-12-21

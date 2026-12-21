@@ -43,7 +43,7 @@ Each stage is verified on the M5 before the next one starts.
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
-| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | not started |
+| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ⛔ blocked 2026-12-21: Zink needs `VK_KHR_external_memory_fd`, which Venus cannot offer on MoltenVK (below) |
 
 ### Display path (decided in stage 2b)
 
@@ -410,4 +410,65 @@ loader) in the Fedora 45 live session, Mesa 26.3.2, 4 vCPU, 4 GiB:
 
 Not yet tested: graphics pipelines and compute shaders (stage 5 starts
 with them), and whether Zink on Venus can run the desktop.
+
+## Stage 5: OpenGL through Zink on Venus — blocked
+
+### What was tried (live ISO, Mesa 26.3.2, 2026-12-21)
+
+`scripts/guest/zink-gl-test.py` renders offscreen with EGL surfaceless and
+OpenGL ES 3. It checks pixels read back and times a fragment-heavy shader
+and a blended fill-rate test at 1920×1080.
+
+* With `MESA_LOADER_DRIVER_OVERRIDE=zink` Mesa first logged `ZINK: failed to
+  choose pdev`. Zink matches its Vulkan device to the DRM render node
+  through `VK_EXT_physical_device_drm` (Venus has it), and it skips the match
+  only when there is a single Vulkan device. llvmpipe is a second one.
+* With the loader limited to the Venus driver (`VK_DRIVER_FILES=…/virtio_icd.aarch64.json`),
+  Zink created its Venus instance and device (the host saw 8 more renderer
+  blobs) and then gave up without an error message. Mesa fell back to
+  llvmpipe both times.
+
+The cause is in `zink_drm_create_screen` (Mesa 26.3.2): a Zink screen on a
+DRM device (GBM, EGL, DRI) **requires `VK_KHR_external_memory_fd`** and
+fails silently (`debug_printf`) without it. Venus offers that extension
+only when the host Vulkan can export memory as an fd or dma-buf. MoltenVK
+cannot. The guest test reports, for the Venus device: no
+`VK_KHR_external_memory_fd`, no `VK_EXT_external_memory_dma_buf` and no
+`VK_EXT_image_drm_format_modifier`. It does have `VK_KHR_swapchain`,
+`VK_KHR_external_semaphore_fd`, `VK_KHR_timeline_semaphore`,
+`VK_KHR_dynamic_rendering` and `VK_EXT_physical_device_drm` (90 device
+extensions in all).
+
+So, with this host stack, **OpenGL and the KDE desktop cannot use the
+host GPU through Zink; only Vulkan programs can** (stage 4c). That holds
+until the host side can offer fd-exportable memory to the guest.
+
+### llvmpipe baseline (for later comparison)
+
+All runs below rendered on llvmpipe, including the two that asked for
+Zink (see above). They are a CPU-rendering baseline only, 4 vCPU:
+
+| Run | Heavy shader, 1920×1080 | 20 blended layers, 1920×1080 | `glReadPixels` 1920×1080 |
+|---|---|---|---|
+| asked for Zink, fell back (run 1) | 44.5 frames/s | 25.3 frames/s | 0.24 ms |
+| asked for Zink, Venus ICD only, fell back | 45.5 / 44.2 frames/s | 25.8 / 25.1 frames/s | 0.25 ms |
+| `LIBGL_ALWAYS_SOFTWARE=1` | 43.5 / 38.8 frames/s | 24.5 / 21.5 frames/s | 0.25 ms |
+
+Every run read back correct pixels. The spread between runs (38.8–45.5
+frames/s) is run-to-run variation on the same renderer.
+
+### Ways forward (not started)
+
+1. **Emulate fd-exportable memory in virglrenderer's Venus renderer on
+   macOS.** Advertise `VK_KHR_external_memory_fd` to the guest and back an
+   "exported" allocation with the mapped-pointer blob path the fork already
+   uses. On unified memory every type is host-visible. This would let Zink
+   create a screen. Unknown: whether images (optimal tiling, Metal textures)
+   can be shared this way; buffers can.
+2. **Desktop composition** would also need KWin to take frames from this
+   GPU. The framework's GPU (card0) refuses to import our dma-bufs (stage
+   3b), so KWin would have to copy through the CPU. Stage 3b measured that
+   copy at about 0.15 ms per 1920×1200 frame.
+3. **Vulkan-only use** works today: compute and offscreen Vulkan programs
+   (for example llama.cpp's Vulkan backend) run on the M5.
 

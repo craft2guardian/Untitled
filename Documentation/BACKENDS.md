@@ -49,7 +49,7 @@ State comes from KVO on `VZVirtualMachine.state`. Errors come from
 
 ### Known limitations
 
-* **No GPU acceleration for Linux guests.** The SDK exposes only a 2D VirtIO GPU, so KDE Plasma renders with Mesa's llvmpipe on the guest vCPUs. Expect desktop effects to cost CPU. Consider fewer effects, or Wayland with lower resolution.
+* **No GPU acceleration for Linux guests (yet).** The built-in VirtIO GPU is 2D only, so KDE Plasma renders with Mesa's llvmpipe on the guest vCPUs. Expect desktop effects to cost CPU. Consider fewer effects, or a lower resolution. macOS 27 adds custom VirtIO devices (`VZCustomVirtioDevice`), which makes our own accelerated virtio-gpu possible. The staged plan and verified results are in [GPU.md](GPU.md).
 * **No disk snapshots.** Virtualization.framework has no copy-on-write disk snapshot API. Save/restore captures RAM and device state only, and assumes the disk has not changed since.
 * **No guest-internal metrics.** Guest CPU, disk and network counters are not exposed. A guest agent (e.g. over vsock) is future work.
 * **NAT only.** Bridged networking needs the restricted `com.apple.vm.networking` entitlement.

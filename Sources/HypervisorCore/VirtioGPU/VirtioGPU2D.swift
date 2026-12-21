@@ -120,6 +120,9 @@ public final class VirtioGPU2D {
     public let limits: Limits
     public private(set) var displayWidth: UInt32
     public private(set) var displayHeight: UInt32
+    /// 1 for a display GPU, 0 for a render-only GPU (no outputs; the guest
+    /// shows its desktop on another GPU).
+    public let scanoutCount: UInt32
     public private(set) var cursor = CursorState()
     private let memory: GuestMemory
     private var resources: [UInt32: Resource] = [:]
@@ -132,7 +135,10 @@ public final class VirtioGPU2D {
     /// Called after UPDATE_CURSOR or MOVE_CURSOR.
     public var onCursorChange: (() -> Void)?
 
-    public init(memory: GuestMemory, displayWidth: UInt32, displayHeight: UInt32, limits: Limits = Limits()) {
+    public init(memory: GuestMemory, displayWidth: UInt32, displayHeight: UInt32,
+                scanoutCount: UInt32 = 1, limits: Limits = Limits()) {
+        precondition(scanoutCount <= 1, "only zero or one scanout is implemented")
+        self.scanoutCount = scanoutCount
         self.memory = memory
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
@@ -142,7 +148,7 @@ public final class VirtioGPU2D {
     /// `struct virtio_gpu_config`: events_read, events_clear, num_scanouts, num_capsets.
     public var configurationSpace: [UInt8] {
         var w = GPUWriter()
-        w.u32(0); w.u32(0); w.u32(1); w.u32(0)
+        w.u32(0); w.u32(0); w.u32(scanoutCount); w.u32(0)
         return w.bytes
     }
 
@@ -205,7 +211,7 @@ public final class VirtioGPU2D {
             let scanoutID = try r.u32(), x = try r.u32(), y = try r.u32()
             _ = try r.u32() // padding
             let resourceID = try r.u32(), hotX = try r.u32(), hotY = try r.u32()
-            guard scanoutID == 0 else { return response(.errInvalidScanoutID, to: header) }
+            guard scanoutID < scanoutCount else { return response(.errInvalidScanoutID, to: header) }
             switch Command(rawValue: header.type) {
             case .updateCursor?:
                 cursor = CursorState(resourceID: resourceID, x: x, y: y, hotX: hotX, hotY: hotY)
@@ -228,7 +234,7 @@ public final class VirtioGPU2D {
         var w = GPUWriter()
         header.writeResponse(.okDisplayInfo, into: &w)
         for index in 0..<16 { // VIRTIO_GPU_MAX_SCANOUTS
-            let enabled = index == 0
+            let enabled = index < scanoutCount
             w.u32(0); w.u32(0)
             w.u32(enabled ? displayWidth : 0); w.u32(enabled ? displayHeight : 0)
             w.u32(enabled ? 1 : 0); w.u32(0)
@@ -262,7 +268,7 @@ public final class VirtioGPU2D {
     private func setScanout(_ r: inout GPUReader) throws -> Response {
         let rect = try r.rect()
         let scanoutID = try r.u32(), resourceID = try r.u32()
-        guard scanoutID == 0 else { return .errInvalidScanoutID }
+        guard scanoutID < scanoutCount else { return .errInvalidScanoutID }
         if resourceID == 0 {
             scanout = nil
             return .okNoData

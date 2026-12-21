@@ -34,11 +34,12 @@ final class VirtioGPUProbe: CustomVirtioProbe {
     /// Called on the device queue when the scanout or cursor changes.
     private var changeHandler: (() -> Void)?
 
-    init(display: DisplayConfiguration) {
+    init(display: DisplayConfiguration, renderOnly: Bool) {
         gpu = VirtioGPU2D(memory: memory,
                           displayWidth: UInt32(clamping: display.widthPixels),
-                          displayHeight: UInt32(clamping: display.heightPixels))
-        super.init(.gpu)
+                          displayHeight: UInt32(clamping: display.heightPixels),
+                          scanoutCount: renderOnly ? 0 : 1)
+        super.init(renderOnly ? .gpu : .gpuDisplay)
         gpu.onFlush = { [unowned self] _ in
             log.add("scanout flushes")
             changeHandler?()

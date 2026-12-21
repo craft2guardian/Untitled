@@ -229,6 +229,19 @@ final class VirtioGPU2DTests: XCTestCase {
         XCTAssertEqual(gpu.hostBytesInUse, 0)
     }
 
+    func testRenderOnlyGPUHasNoScanouts() {
+        gpu = GPU(memory: memory, displayWidth: 1920, displayHeight: 1200, scanoutCount: 0)
+        XCTAssertEqual(gpu.configurationSpace[8], 0)
+        var r = GPUReader(gpu.handleControl(request(.getDisplayInfo)))
+        XCTAssertEqual(try r.u32(), GPU.Response.okDisplayInfo.rawValue)
+        try? r.skip(20)
+        XCTAssertEqual(try r.rect(), GPU.Rect(x: 0, y: 0, width: 0, height: 0))
+        XCTAssertEqual(try r.u32(), 0)
+        // Resources still work; scanouts do not exist.
+        XCTAssertEqual(create(1, width: 4, height: 4), .okNoData)
+        XCTAssertEqual(setScanout(1, width: 4, height: 4), .errInvalidScanoutID)
+    }
+
     func testCursorQueue() {
         var w = GPUWriter()
         w.u32(GPU.Command.updateCursor.rawValue); w.u32(0); w.u64(0); w.u32(0); w.u32(0)

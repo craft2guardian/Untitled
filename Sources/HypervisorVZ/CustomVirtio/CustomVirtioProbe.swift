@@ -17,10 +17,15 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
     /// `console=hvcN` for it on the kernel command line to send kernel
     /// messages through it.
     case console
-    /// virtio-gpu (VirtIO device ID 16), 2D only: our own GPU device model
-    /// (`VirtioGPU2D`). Replaces the framework's graphics device, so the
-    /// built-in display view shows nothing; use a snapshot to see the guest.
+    /// virtio-gpu (VirtIO device ID 16), 2D only, render-only: no outputs.
+    /// The framework's GPU stays and shows the desktop (with working input);
+    /// ours is the device that 3D rendering will run on.
     case gpu
+    /// virtio-gpu with one output, replacing the framework's GPU. Shows the
+    /// guest headless (snapshots) and in the app, but keyboard and pointer
+    /// do not work: the framework's view forwards no input to a VM without
+    /// its own graphics device (verified 2026-12-21).
+    case gpuDisplay = "gpu-display"
 
     /// The modern VirtIO PCI device ID the guest sees (0x1040 + device ID),
     /// as printed by the kernel's PCI scan, e.g. `[1af4:1044]`.
@@ -30,7 +35,7 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
         switch self {
         case .rng: 4
         case .console: 3
-        case .gpu: 16
+        case .gpu, .gpuDisplay: 16
         }
     }
 
@@ -53,6 +58,9 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
                 throw ParseError(description: "Unknown experimental device '\(name)'. Known: \(known)")
             }
             result.insert(device)
+        }
+        if result.contains(.gpu) && result.contains(.gpuDisplay) {
+            throw ParseError(description: "Choose one of gpu (render-only) and gpu-display.")
         }
         return result
     }
@@ -139,7 +147,8 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
         switch kind {
         case .rng: VirtioRNGProbe(kind)
         case .console: VirtioConsoleProbe(kind)
-        case .gpu: VirtioGPUProbe(display: display)
+        case .gpu: VirtioGPUProbe(display: display, renderOnly: true)
+        case .gpuDisplay: VirtioGPUProbe(display: display, renderOnly: false)
         }
     }
 

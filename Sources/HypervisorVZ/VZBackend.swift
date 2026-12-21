@@ -255,7 +255,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
     /// input. Our frames are drawn on top of it.
     private func addGPUOverlay(to view: VZVirtualMachineView) {
         #if compiler(>=6.4)
-        guard #available(macOS 27, *), experimentalDevices.contains(.gpu) else { return }
+        guard #available(macOS 27, *), experimentalDevices.contains(.gpuDisplay) else { return }
         let overlay = GPUFrameView(frame: view.bounds)
         overlay.autoresizingMask = [.width, .height]
         view.addSubview(overlay)

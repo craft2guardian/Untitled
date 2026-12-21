@@ -28,9 +28,10 @@ enum VZMachineBuilder {
         vz.bootLoader = try makeBootLoader(c.boot, bundle: bundle)
         vz.storageDevices = try makeStorage(c, bundle: bundle)
         vz.networkDevices = makeNetwork(c.network)
-        // Our own virtio-gpu replaces the framework's: two GPUs would leave
-        // the guest's console on whichever probes first.
-        vz.graphicsDevices = experimental.contains(.gpu) ? [] : [makeGraphics(c.display)]
+        // A display GPU of ours replaces the framework's: two display GPUs
+        // would leave the guest's console on whichever probes first. A
+        // render-only one (.gpu) sits next to it.
+        vz.graphicsDevices = experimental.contains(.gpuDisplay) ? [] : [makeGraphics(c.display)]
         vz.keyboards = [VZUSBKeyboardConfiguration()]
         vz.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
 

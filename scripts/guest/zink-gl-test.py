@@ -11,10 +11,15 @@ Uses only the system libEGL and libGLESv2 through ctypes:
 3. times a fragment-heavy shader and a blended fill-rate test, and the
    readback of one full frame.
 
+Uses OpenGL ES 3 when the driver offers it, else ES 2.0 (Zink on KosmicKrisp
+has no transform feedback, which caps it at ES 2.0). GL_ES=2 forces ES 2.0, so
+another driver can run the identical workload for comparison.
+
 Prints lines starting with "GL " and a tag given as the first argument.
 Every number is measured here.
 """
 import ctypes as C
+import os
 import sys
 import time
 
@@ -37,6 +42,9 @@ gl.glGetString.restype = C.c_char_p
 gl.glReadPixels.argtypes = [C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p]
 gl.glUniform1f.argtypes = [C.c_int, C.c_float]
 gl.glClearColor.argtypes = [C.c_float] * 4
+gl.glBufferData.argtypes = [C.c_uint, C.c_ssize_t, C.c_void_p, C.c_uint]
+gl.glVertexAttribPointer.argtypes = [C.c_uint, C.c_int, C.c_uint, C.c_ubyte, C.c_int, C.c_void_p]
+gl.glTexImage2D.argtypes = [C.c_uint, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_void_p]
 
 
 def out(text):
@@ -55,65 +63,67 @@ if not display or not egl.eglInitialize(display, C.byref(major), C.byref(minor))
     fail(f"eglInitialize: 0x{egl.eglGetError():x}")
 out(f"EGL {major.value}.{minor.value} vendor {egl.eglQueryString(display, 0x3053).decode()}")
 egl.eglBindAPI(0x30A0)  # EGL_OPENGL_ES_API
-attributes = (C.c_int * 3)(0x3098, 3, 0x3038)  # EGL_CONTEXT_MAJOR_VERSION 3, EGL_NONE
-context = egl.eglCreateContext(display, None, None, attributes)  # EGL_KHR_no_config_context
-if not context or not egl.eglMakeCurrent(display, None, None, context):
-    error = egl.eglGetError()
-    # Say what the driver does offer before giving up.
-    for api, name, version in ((0x30A0, "OpenGL ES", 2), (0x30A2, "OpenGL", 1)):
-        egl.eglBindAPI(api)
-        attributes = (C.c_int * 3)(0x3098, version, 0x3038)
-        other = egl.eglCreateContext(display, None, None, attributes)
-        if other and egl.eglMakeCurrent(display, None, None, other):
-            out(f"{name} {version} context works: renderer {gl.glGetString(0x1F01).decode()}, "
-                f"version {gl.glGetString(0x1F02).decode()}, "
-                f"GLSL {(gl.glGetString(0x8B8C) or b'?').decode()}")
-            egl.eglMakeCurrent(display, None, None, None)
-        else:
-            out(f"{name} {version} context: 0x{egl.eglGetError():x}")
-    fail(f"OpenGL ES 3 context: 0x{error:x}")
+
+
+def make_context(version):
+    attributes = (C.c_int * 3)(0x3098, version, 0x3038)  # EGL_CONTEXT_MAJOR_VERSION, EGL_NONE
+    handle = egl.eglCreateContext(display, None, None, attributes)  # EGL_KHR_no_config_context
+    return handle if handle and egl.eglMakeCurrent(display, None, None, handle) else None
+
+
+ES = int(os.environ.get("GL_ES", "3"))
+context = make_context(ES)
+if not context and ES == 3:
+    out(f"no OpenGL ES 3 context (0x{egl.eglGetError():x}); using OpenGL ES 2.0")
+    ES = 2
+    context = make_context(ES)
+if not context:
+    fail(f"OpenGL ES {ES} context: 0x{egl.eglGetError():x}")
 out(f"renderer {gl.glGetString(0x1F01).decode()}")
 out(f"version {gl.glGetString(0x1F02).decode()}")
 
-GL_FRAMEBUFFER, GL_RENDERBUFFER, GL_RGBA8 = 0x8D40, 0x8D41, 0x8058
-framebuffer, renderbuffer = C.c_uint(), C.c_uint()
+GL_FRAMEBUFFER, GL_TEXTURE_2D = 0x8D40, 0x0DE1
+framebuffer, texture = C.c_uint(), C.c_uint()
+gl.glGenTextures(1, C.byref(texture))
+gl.glBindTexture(GL_TEXTURE_2D, texture)
+gl.glTexImage2D(GL_TEXTURE_2D, 0, 0x1908, W, H, 0, 0x1908, 0x1401, None)  # RGBA, UNSIGNED_BYTE
+gl.glTexParameteri(GL_TEXTURE_2D, 0x2801, 0x2600)  # MIN_FILTER NEAREST (no mipmaps)
 gl.glGenFramebuffers(1, C.byref(framebuffer))
 gl.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer)
-gl.glGenRenderbuffers(1, C.byref(renderbuffer))
-gl.glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer)
-gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, W, H)
-gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, 0x8CE0, GL_RENDERBUFFER, renderbuffer)  # COLOR_ATTACHMENT0
+gl.glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8CE0, GL_TEXTURE_2D, texture, 0)  # COLOR_ATTACHMENT0
 if gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) != 0x8CD5:
     fail("framebuffer incomplete")
 gl.glViewport(0, 0, W, H)
 
-VERTEX = b"""#version 300 es
-void main() {
-    vec2 p = vec2(float((gl_VertexID & 1) << 2), float((gl_VertexID & 2) << 1)) - 1.0;
-    gl_Position = vec4(p, 0.0, 1.0);
-}
+# One triangle covering the viewport, from a vertex buffer (ES 2.0 has no gl_VertexID).
+VERTEX = b"""attribute vec2 pos;
+void main() { gl_Position = vec4(pos, 0.0, 1.0); }
 """
-GRADIENT = b"""#version 300 es
-precision highp float;
-out vec4 color;
-void main() { color = vec4(gl_FragCoord.x / 1920.0, gl_FragCoord.y / 1080.0, 0.25, 1.0); }
+GRADIENT = b"""precision highp float;
+void main() { gl_FragColor = vec4(gl_FragCoord.x / 1920.0, gl_FragCoord.y / 1080.0, 0.25, 1.0); }
 """
-HEAVY = b"""#version 300 es
-precision highp float;
+HEAVY = b"""precision highp float;
 uniform float t;
-out vec4 color;
 void main() {
     vec2 p = gl_FragCoord.xy / vec2(1920.0, 1080.0);
     float v = 0.0;
     for (int i = 0; i < 64; i++) { v += sin(p.x * float(i) + t) * cos(p.y * float(i) - t); }
-    color = vec4(fract(v), fract(v * 0.5), fract(v * 0.25), 1.0);
+    gl_FragColor = vec4(fract(v), fract(v * 0.5), fract(v * 0.25), 1.0);
 }
 """
-FLAT = b"""#version 300 es
-precision mediump float;
-out vec4 color;
-void main() { color = vec4(0.02, 0.01, 0.005, 0.1); }
+FLAT = b"""precision mediump float;
+void main() { gl_FragColor = vec4(0.02, 0.01, 0.005, 0.1); }
 """
+# GLSL ES 1.00 runs on both ES 2.0 and ES 3 contexts, so both measure the same shaders.
+out(f"shaders: GLSL ES 1.00 on OpenGL ES {ES}")
+
+vertices = (C.c_float * 6)(-1.0, -1.0, 3.0, -1.0, -1.0, 3.0)
+vbo = C.c_uint()
+gl.glGenBuffers(1, C.byref(vbo))
+gl.glBindBuffer(0x8892, vbo)  # ARRAY_BUFFER
+gl.glBufferData(0x8892, C.c_ssize_t(C.sizeof(vertices)), vertices, 0x88E4)  # STATIC_DRAW
+gl.glEnableVertexAttribArray(0)
+gl.glVertexAttribPointer(0, 2, 0x1406, 0, 0, None)  # FLOAT
 
 
 def program(fragment):
@@ -130,6 +140,7 @@ def program(fragment):
             gl.glGetShaderInfoLog(shader, 2048, None, log)
             fail(f"shader: {log.value.decode()}")
         gl.glAttachShader(handle, shader)
+    gl.glBindAttribLocation(handle, 0, b"pos")
     gl.glLinkProgram(handle)
     ok = C.c_int()
     gl.glGetProgramiv(handle, 0x8B82, C.byref(ok))

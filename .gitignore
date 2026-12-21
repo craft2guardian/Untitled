@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+build/
+*.xcodeproj/xcuserdata/
+DerivedData/
+.DS_Store
+# VM data never belongs in the repository
+*.img
+*.iso
+*.raw
+*.fd
+*.vzvmsave

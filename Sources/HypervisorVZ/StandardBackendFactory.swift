@@ -1,0 +1,41 @@
+import Foundation
+import HypervisorCore
+
+/// The factory the app and CLI use. Virtualization.framework is the
+/// production backend; the Hypervisor.framework backend is not implemented
+/// and reports itself unavailable rather than pretending.
+@MainActor
+public struct StandardBackendFactory: VMBackendFactory {
+    public init() {}
+
+    public func availability(of kind: BackendKind) -> Result<Void, VMError> {
+        switch kind {
+        case .virtualization:
+            #if canImport(Virtualization)
+            return VZBackend.isSupported
+                ? .success(())
+                : .failure(.backendUnavailable(.virtualization, reason: "VZVirtualMachine.isSupported is false. The binary needs the com.apple.security.virtualization entitlement and must run natively on Apple silicon."))
+            #else
+            return .failure(.backendUnavailable(.virtualization, reason: "Virtualization.framework is only available on macOS."))
+            #endif
+        case .hypervisor:
+            return .failure(.backendUnavailable(.hypervisor, reason: "Not implemented yet. See Documentation/BACKENDS.md."))
+        }
+    }
+
+    public func limits(for kind: BackendKind) -> HostLimits {
+        #if canImport(Virtualization)
+        if kind == .virtualization { return VZBackend.frameworkLimits }
+        #endif
+        return .currentHost
+    }
+
+    public func makeBackend(kind: BackendKind) throws -> VMBackend {
+        if case let .failure(error) = availability(of: kind) { throw error }
+        #if canImport(Virtualization)
+        return VZBackend()
+        #else
+        throw VMError.backendUnavailable(kind, reason: "Unsupported platform.")
+        #endif
+    }
+}

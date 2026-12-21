@@ -1,0 +1,284 @@
+#if canImport(Virtualization)
+import AppKit
+import Foundation
+@preconcurrency import Virtualization
+import HypervisorCore
+
+/// Production backend on Apple's Virtualization.framework.
+///
+/// Every `VZVirtualMachine` is created on, and driven from, the main queue
+/// (the framework's default). The guest itself runs in Apple's
+/// `com.apple.Virtualization.VirtualMachine` XPC process, so main-queue use
+/// does not put guest execution on the UI thread.
+@MainActor
+public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
+    public let kind = BackendKind.virtualization
+    public let events: AsyncStream<VMEvent>
+    public private(set) var state: VMState = .stopped {
+        didSet { if oldValue != state { continuation.yield(.stateChanged(state)) } }
+    }
+
+    private let continuation: AsyncStream<VMEvent>.Continuation
+    private var machine: VZVirtualMachine?
+    private var configuration: VMConfiguration?
+    private var serialInput: Pipe?
+    private var serialOutput: Pipe?
+    private var stateObservation: NSKeyValueObservation?
+    private var lastStopError: String?
+    private var saveRestoreSupported = false
+    private let displayViews = NSHashTable<VZVirtualMachineView>.weakObjects()
+
+    public override init() {
+        (events, continuation) = AsyncStream.makeStream(of: VMEvent.self, bufferingPolicy: .bufferingNewest(512))
+        super.init()
+    }
+
+    public static var isSupported: Bool { VZVirtualMachine.isSupported }
+
+    public var limits: HostLimits { Self.frameworkLimits }
+
+    public static var frameworkLimits: HostLimits {
+        HostLimits(hostCPUCount: ProcessInfo.processInfo.activeProcessorCount,
+                   hostPhysicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+                   minimumCPUCount: VZVirtualMachineConfiguration.minimumAllowedCPUCount,
+                   maximumCPUCount: VZVirtualMachineConfiguration.maximumAllowedCPUCount,
+                   minimumMemoryBytes: VZVirtualMachineConfiguration.minimumAllowedMemorySize,
+                   maximumMemoryBytes: VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+    }
+
+    public var capabilities: BackendCapabilities {
+        BackendCapabilities(
+            canRun: Self.isSupported,
+            efiBoot: true,
+            directKernelBoot: true,
+            graphicalDisplay: true,
+            automaticDisplayResize: true,
+            serialConsole: true,
+            natNetworking: true,
+            pauseResume: true,
+            gracefulStop: true,
+            saveRestoreState: saveRestoreSupported,
+            diskSnapshots: false,
+            gpuAcceleration: false,
+            clipboardSharing: true,
+            audioOutput: true,
+            notes: [
+                "Graphics: 2D VirtIO GPU. The SDK exposes no 3D acceleration for Linux guests, so KDE Plasma renders with Mesa llvmpipe on the guest CPUs.",
+                "Snapshots: whole-machine save/restore of a paused VM only; disk contents are not versioned.",
+            ])
+    }
+
+    // MARK: Preparation
+
+    public func prepare(configuration: VMConfiguration, bundle: VMBundleContext) throws {
+        guard !state.isActive else { throw VMError.invalidTransition(operation: .start, state: state) }
+        guard Self.isSupported else {
+            throw VMError.backendUnavailable(.virtualization, reason: "This Mac or process does not support virtualisation (check the com.apple.security.virtualization entitlement and that the app is not running under Rosetta).")
+        }
+        let output = try VZMachineBuilder.build(configuration, bundle: bundle)
+        saveRestoreSupported = (try? output.configuration.validateSaveRestoreSupport()) != nil
+
+        tearDownSerial()
+        let vm = VZVirtualMachine(configuration: output.configuration) // main queue
+        vm.delegate = self
+        stateObservation = vm.observe(\.state, options: [.new]) { [weak self] vm, _ in
+            // KVO fires on the VM's queue, which is the main queue.
+            MainActor.assumeIsolated { self?.syncState(vm.state) }
+        }
+        machine = vm
+        self.configuration = configuration
+        serialInput = output.serialInput
+        serialOutput = output.serialOutput
+        startSerialReader()
+        lastStopError = nil
+        state = .stopped
+        for view in displayViews.allObjects { view.virtualMachine = vm }
+    }
+
+    // MARK: Lifecycle
+
+    public func start() async throws {
+        let vm = try requireMachine()
+        try VMLifecycle.check(.start, in: state)
+        guard vm.canStart else { throw VMError.backend("The virtual machine cannot start in its current state.") }
+        state = .starting
+        do {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                vm.start { c.resume(with: $0) }
+            }
+        } catch {
+            state = .error(error.localizedDescription)
+            throw VMError.backend("Start failed: \(Self.describe(error))")
+        }
+        syncState(vm.state)
+    }
+
+    public func pause() async throws {
+        let vm = try requireMachine()
+        try VMLifecycle.check(.pause, in: state)
+        guard vm.canPause else { throw VMError.backend("The virtual machine cannot be paused now.") }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            vm.pause { c.resume(with: $0) }
+        }
+        syncState(vm.state)
+    }
+
+    public func resume() async throws {
+        let vm = try requireMachine()
+        try VMLifecycle.check(.resume, in: state)
+        guard vm.canResume else { throw VMError.backend("The virtual machine cannot be resumed now.") }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            vm.resume { c.resume(with: $0) }
+        }
+        syncState(vm.state)
+    }
+
+    public func requestStop() throws {
+        let vm = try requireMachine()
+        try VMLifecycle.check(.requestStop, in: state)
+        guard vm.canRequestStop else { throw VMError.backend("The guest cannot receive a stop request now.") }
+        do { try vm.requestStop() } catch {
+            throw VMError.backend("Stop request failed: \(Self.describe(error))")
+        }
+    }
+
+    public func forceStop() async throws {
+        let vm = try requireMachine()
+        try VMLifecycle.check(.forceStop, in: state)
+        guard vm.canStop else { throw VMError.backend("The virtual machine cannot be stopped now.") }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            vm.stop { error in
+                if let error { c.resume(throwing: error) } else { c.resume() }
+            }
+        }
+        syncState(vm.state)
+    }
+
+    // MARK: Save / restore
+
+    public func saveState(to url: URL) async throws {
+        let vm = try requireMachine()
+        guard saveRestoreSupported else { throw VMError.capabilityUnavailable("save machine state for this configuration") }
+        try VMLifecycle.check(.saveState, in: state)
+        // Write to a temporary file first so a failed save never destroys the previous one.
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).partial")
+        try? FileManager.default.removeItem(at: temporary)
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            vm.saveMachineStateTo(url: temporary) { error in
+                if let error { c.resume(throwing: error) } else { c.resume() }
+            }
+        }
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: url)
+        }
+        syncState(vm.state)
+    }
+
+    public func restoreState(from url: URL) async throws {
+        let vm = try requireMachine()
+        guard saveRestoreSupported else { throw VMError.capabilityUnavailable("restore machine state for this configuration") }
+        try VMLifecycle.check(.restoreState, in: state)
+        guard FileManager.default.fileExists(atPath: url.path) else { throw VMError.notFound(path: url.path) }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            vm.restoreMachineStateFrom(url: url) { error in
+                if let error { c.resume(throwing: error) } else { c.resume() }
+            }
+        }
+        syncState(vm.state)
+    }
+
+    // MARK: Console
+
+    public func sendConsoleInput(_ data: Data) {
+        try? serialInput?.fileHandleForWriting.write(contentsOf: data)
+    }
+
+    private func startSerialReader() {
+        guard let handle = serialOutput?.fileHandleForReading else { return }
+        let continuation = self.continuation
+        handle.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                continuation.yield(.consoleOutput(data))
+            }
+        }
+    }
+
+    private func tearDownSerial() {
+        serialOutput?.fileHandleForReading.readabilityHandler = nil
+        serialInput = nil
+        serialOutput = nil
+    }
+
+    // MARK: Display
+
+    public func makeDisplayView() -> NSView {
+        let view = VZVirtualMachineView()
+        view.virtualMachine = machine
+        view.capturesSystemKeys = true
+        view.automaticallyReconfiguresDisplay = configuration?.display.automaticallyReconfigures ?? true
+        displayViews.add(view)
+        return view
+    }
+
+    // MARK: Helpers
+
+    private func requireMachine() throws -> VZVirtualMachine {
+        guard let machine else { throw VMError.notPrepared }
+        return machine
+    }
+
+    private func syncState(_ s: VZVirtualMachine.State) {
+        switch s {
+        case .stopped: state = .stopped
+        case .running: state = .running
+        case .paused: state = .paused
+        case .error: state = .error(lastStopError ?? "The virtual machine stopped because of an internal error.")
+        case .starting: state = .starting
+        case .pausing: state = .pausing
+        case .resuming: state = .resuming
+        case .stopping: state = .stopping
+        case .saving: state = .saving
+        case .restoring: state = .restoring
+        @unknown default: break
+        }
+    }
+
+    static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        var text = ns.localizedDescription
+        if let reason = ns.localizedFailureReason { text += " (\(reason))" }
+        if ns.domain == VZErrorDomain { text += " [VZError \(ns.code)]" }
+        return text
+    }
+}
+
+extension VZBackend: VZVirtualMachineDelegate {
+    nonisolated public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        MainActor.assumeIsolated {
+            continuation.yield(.guestStopped)
+            syncState(virtualMachine.state)
+        }
+    }
+
+    nonisolated public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        MainActor.assumeIsolated {
+            let message = Self.describe(error)
+            lastStopError = message
+            continuation.yield(.stoppedWithError(message))
+            syncState(virtualMachine.state)
+        }
+    }
+
+    nonisolated public func virtualMachine(_ virtualMachine: VZVirtualMachine,
+                                           networkDevice: VZNetworkDevice,
+                                           attachmentWasDisconnectedWithError error: Error) {
+        let message = error.localizedDescription
+        MainActor.assumeIsolated { continuation.yield(.networkDisconnected(message)) }
+    }
+}
+#endif

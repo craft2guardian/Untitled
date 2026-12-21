@@ -39,7 +39,7 @@ Each stage is verified on the M5 before the next one starts.
 | 2a | Our own virtio-gpu device model, 2D only, driven by the stock guest driver | ✅ verified 2026-12-21 (below) |
 | 2b | Display path decision: replace the framework's display, or render only next to it | ✅ decided 2026-12-21: **render-only** (below) |
 | 3a | Blob resources and host memory mapped into the guest through a VirtIO shared memory region | ✅ verified 2026-12-21 (below) |
-| 3b | Cost of copying a render-only result to the framework's GPU in the guest | not started |
+| 3b | Cost of copying a render-only result to the framework's GPU in the guest | ✅ measured 2026-12-21: copy ≈ 1% of a frame; display paced at 60 Hz (below) |
 | 4 | Venus context: virglrenderer + MoltenVK on the host | not started |
 | 5 | Fedora KDE on venus/Zink; measure against llvmpipe | not started |
 
@@ -213,8 +213,8 @@ device would hand out zeroed memory.
 
 ### Verified on the M5 (live ISO, 2026-12-21)
 
-A Python script in the guest drove the stock driver through DRM ioctls on
-`renderD129`. It was typed in over the serial console and run with `sudo`.
+A Python script in the guest (`scripts/guest/gpu-blob-test.py`) drove the
+stock driver through DRM ioctls on `renderD129`. It was typed in over the serial console and run with `sudo`.
 
 * The kernel printed `Host memory window: 0x180000000 +0x10000000`, then
   `+virgl +resource_blob +host_visible +blob_alignment` and `KMS disabled`.
@@ -246,3 +246,46 @@ Not checked in this run: whether the live desktop is affected by `+virgl` on
 our device. Mesa may try virgl on `renderD129` and fall back, because it
 finds no capsets. `gpu` (without blobs) stays the setting for using the
 desktop.
+
+## Stage 3b: getting a frame onto the display
+
+With a render-only GPU, a finished frame lives in our device's memory and has
+to reach the framework's GPU (`card0`) inside the guest. Stage 3b measured
+that path on the M5. The test is `scripts/guest/frame-copy-test.py`: live
+ISO, `gpu-blob`, display manager stopped so the script can drive `card0`.
+
+**Zero copy is not possible.** Our blob exports as a dma-buf, but `card0`
+refuses to import it (`ENODEV`). The guest kernel's virtio-gpu cannot import
+a foreign buffer on a device without blob support, and the framework's GPU
+has none. Every frame is therefore copied once by the guest CPU into a
+`card0` scanout buffer. Then the framework's host side takes it with
+TRANSFER_TO_HOST_2D and RESOURCE_FLUSH (`DIRTYFB`).
+
+Results, 1920×1200 XRGB (9,216,000 bytes per frame), 60 samples each:
+
+| Step | Median | p90 |
+|---|---|---|
+| Copy host blob → `card0` scanout buffer (same frame each time, cache-warm) | 0.15 ms | 0.15 ms |
+| Copy guest RAM → `card0` scanout buffer (for comparison) | 0.15 ms | 0.15 ms |
+| Copy host blob → scanout, rotating through 8 frames (74 MB, cache-cold) | 0.19 ms | 0.97 ms |
+| `DIRTYFB`, full frame | 16.57 ms | 19.03 ms |
+| `DIRTYFB`, 64×64 area | 16.59 ms | 19.71 ms |
+| Copy + `DIRTYFB` in a loop | 60.1 frames/s (16.64 ms per frame) | |
+
+What this shows:
+
+* **The copy is cheap:** about 1% of a 60 Hz frame. Reading from host-visible
+  memory costs the same as reading guest RAM here.
+* **The display path is paced at 60 Hz, whatever the size.** A 64×64 update
+  takes as long as a full frame. So the wait is the framework's refresh, not
+  the transfer. The guest kernel waits on each update's fence (up to 50 ms),
+  which is why one `DIRTYFB` takes a whole refresh interval.
+* **The render-only design is viable.** The display costs one cheap copy per
+  frame and is capped at 60 frames/s by the framework, which would cap any
+  design that uses its display. 3D rendering speed is decided on our device
+  (stages 4 and 5).
+
+Seen along the way: with `gpu-blob`, KWin on the live desktop opened
+`renderD129` as well as `card0` and `renderD128`. A Plasma app logged Mesa
+falling back after trying Zink and failing to load a driver. Whether the
+desktop renders differently than with plain `gpu` was not compared.

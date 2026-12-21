@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sergio Lopez <slp@redhat.com>
+Date: Tue, 20 Feb 2024 10:49:27 +0100
+Subject: [PATCH 2/7] venus: use nanosleep on macOS
+
+macOS doesn't have clock_nanosleep, so use nanosleep which is the
+function providing the closest semantics.
+
+Signed-off-by: Sergio Lopez <slp@redhat.com>
+---
+ src/venus/vkr_ring.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 0e46df8..08d8ef4 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -204,7 +204,11 @@ vkr_ring_relax(uint32_t *iter)
+       .tv_sec = us / 1000000,
+       .tv_nsec = (us % 1000000) * 1000,
+    };
++#ifdef __APPLE__
++   nanosleep(&ts, NULL);
++#else
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
++#endif
+ }
+ 
+ static bool

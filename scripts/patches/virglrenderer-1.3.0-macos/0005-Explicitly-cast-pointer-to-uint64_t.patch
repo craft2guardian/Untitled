@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sergio Lopez <slp@redhat.com>
+Date: Thu, 31 Oct 2024 16:15:20 +0100
+Subject: [PATCH 5/7] Explicitly cast pointer to uint64_t
+
+Signed-off-by: Sergio Lopez <slp@redhat.com>
+---
+ src/venus/vkr_device_memory.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 2c26151..32e213b 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -581,7 +581,7 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       *out_blob = (struct virgl_context_blob){
+          .type = fd_type,
+          .u.fd = -1,
+-         .map_ptr = ptr,
++         .map_ptr = (uint64_t) ptr,
+          .map_info = map_info,
+          .vulkan_info = vulkan_info,
+       };

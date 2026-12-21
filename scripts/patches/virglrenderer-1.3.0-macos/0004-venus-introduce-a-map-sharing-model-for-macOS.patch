@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sergio Lopez <slp@redhat.com>
+Date: Tue, 20 Feb 2024 11:50:51 +0100
+Subject: [PATCH 4/7] venus: introduce a map sharing model for macOS
+
+Since on macOS we can't rely on exporting mappings using file
+descriptors, we introduce a mechanism for sharing memory mappings mapped
+directly into the process.
+
+Signed-off-by: Sergio Lopez <slp@redhat.com>
+---
+ src/venus/vkr_context.c       | 30 ++++++++++++++++++++++++++++++
+ src/venus/vkr_device_memory.c | 32 ++++++++++++++++++++++++++++++++
+ src/venus/vkr_renderer.c      |  6 ++++++
+ src/venus/vkr_renderer.h      |  1 +
+ src/venus_context.c           |  3 ++-
+ src/virgl_context.h           |  3 +++
+ src/virgl_resource.c          |  4 ++++
+ src/virgl_resource.h          |  3 +++
+ src/virglrenderer.c           | 20 ++++++++++++++++++++
+ src/virglrenderer.h           |  6 ++++++
+ 10 files changed, 107 insertions(+), 1 deletion(-)
+
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 4bf526a..e333929 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -251,6 +251,35 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    return true;
+ }
+ 
++#ifdef __APPLE__
++static bool
++vkr_context_create_resource_from_shm(struct vkr_context *ctx,
++                                     uint32_t res_id,
++                                     uint64_t blob_size,
++                                     struct virgl_context_blob *out_blob)
++{
++   assert(!vkr_context_get_resource(ctx, res_id));
++
++   void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++   if (mmap_ptr == MAP_FAILED) {
++      return false;
++   }
++
++   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
++                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
++      munmap(mmap_ptr, blob_size);
++      return false;
++   }
++
++   *out_blob = (struct virgl_context_blob){
++      .type = VIRGL_RESOURCE_OPAQUE_HANDLE,
++      .map_ptr = (uint64_t) mmap_ptr,
++      .map_info = VIRGL_RENDERER_MAP_CACHE_CACHED,
++   };
++
++   return true;
++}
++#else
+ static bool
+ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
+                                      uint32_t res_id,
+@@ -305,6 +334,7 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+ 
+    return true;
+ }
++#endif
+ 
+ static bool
+ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index ffe621b..2c26151 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -393,6 +393,12 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+    if (!mem)
+       return;
+ 
++#ifdef __APPLE__
++   if (mem->exported) {
++      vkUnmapMemory(mem->device->base.handle.device, mem->base.handle.device_memory);
++   }
++#endif
++
+    vkr_device_memory_release(mem);
+    vkr_device_memory_destroy_and_remove(dispatch->data, args);
+ }
+@@ -557,8 +563,34 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       vulkan_info.allocation_size = mem->allocation_size;
+       vulkan_info.memory_type_index = mem->memory_type_index;
+    } else {
++#ifdef __APPLE__
++      void *ptr;
++      if (vkMapMemory(mem->device->base.handle.device, mem->base.handle.device_memory,
++                      0, mem->allocation_size, 0, &ptr) != VK_SUCCESS) {
++         vkr_log("vkMapMemory failed");
++         return false;
++      }
++
++      fd_type = VIRGL_RESOURCE_OPAQUE_HANDLE;
++      handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++      vulkan_info.allocation_size = mem->allocation_size;
++      vulkan_info.memory_type_index = mem->memory_type_index;
++
++      mem->exported = true;
++
++      *out_blob = (struct virgl_context_blob){
++         .type = fd_type,
++         .u.fd = -1,
++         .map_ptr = ptr,
++         .map_info = map_info,
++         .vulkan_info = vulkan_info,
++      };
++
++      return true;
++#else
+       vkr_log("mem is not exportable");
+       return false;
++#endif
+    }
+ 
+    int fd;
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index c43a96e..11cf17c 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -178,6 +178,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
++                             uint64_t *out_map_ptr,
+                              struct virgl_resource_vulkan_info *out_vulkan_info)
+ {
+    TRACE_FUNC();
+@@ -193,8 +194,13 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+    if (!vkr_context_create_resource(ctx, res_id, blob_id, blob_size, blob_flags, &blob))
+       return false;
+ 
++#ifdef __APPLE__
++   assert(blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE);
++   *out_map_ptr = blob.map_ptr;
++#else
+    assert(blob.type == VIRGL_RESOURCE_FD_SHM || blob.type == VIRGL_RESOURCE_FD_DMABUF ||
+           blob.type == VIRGL_RESOURCE_FD_OPAQUE);
++#endif
+ 
+    *out_fd_type = blob.type;
+    *out_res_fd = blob.u.fd;
+diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
+index be3ae04..8773577 100644
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -62,6 +62,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
++                             uint64_t *out_map_ptr,
+                              struct virgl_resource_vulkan_info *out_vulkan_info);
+ 
+ bool
+diff --git a/src/venus_context.c b/src/venus_context.c
+index f6c238a..33559c9 100644
+--- a/src/venus_context.c
++++ b/src/venus_context.c
+@@ -124,7 +124,7 @@ venus_context_get_blob(struct virgl_context *base,
+    struct virgl_resource_vulkan_info vulkan_info;
+ 
+    if (!vkr_renderer_create_resource(base->ctx_id, res_id, blob_id, blob_size, blob_flags,
+-                                     &fd_type, &res_fd, &map_info, &vulkan_info)) {
++                                     &fd_type, &res_fd, &map_info, &map_ptr, &vulkan_info)) {
+       //fprintf(stderr, "can't create res %d with blob %llu\n", res_id, blob_id);
+       return -1;
+    }
+@@ -134,6 +134,7 @@ venus_context_get_blob(struct virgl_context *base,
+    blob->type = fd_type;
+    blob->u.fd = res_fd;
+    blob->map_info = map_info;
++   blob->map_ptr = map_ptr;
+    blob->vulkan_info = vulkan_info;
+ 
+    //fprintf(stderr, "%s: fd=0x%llx\n", __func__, map_ptr);
+diff --git a/src/virgl_context.h b/src/virgl_context.h
+index 25bc106..6516b56 100644
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -47,6 +47,9 @@ struct virgl_context_blob {
+    } u;
+ 
+    uint32_t map_info;
++#ifdef __APPLE__
++   uint64_t map_ptr;
++#endif
+ 
+    struct virgl_resource_vulkan_info vulkan_info;
+ };
+diff --git a/src/virgl_resource.c b/src/virgl_resource.c
+index 0ee5468..7811471 100644
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -262,7 +262,11 @@ virgl_resource_export_fd(struct virgl_resource *res, int *fd)
+       if (!ctx)
+          return VIRGL_RESOURCE_FD_INVALID;
+ 
++#ifdef __APPLE__
++      return VIRGL_RESOURCE_OPAQUE_HANDLE;
++#else
+       return ctx->export_opaque_handle(ctx, res, fd);
++#endif
+    } else if (res->fd_type != VIRGL_RESOURCE_FD_INVALID) {
+       *fd = os_dupfd_cloexec(res->fd);
+       return *fd >= 0 ? res->fd_type : VIRGL_RESOURCE_FD_INVALID;
+diff --git a/src/virgl_resource.h b/src/virgl_resource.h
+index 8eb770e..3ffbcc7 100644
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -98,6 +98,9 @@ struct virgl_resource {
+    int iov_count;
+ 
+    uint32_t map_info;
++#ifdef __APPLE__
++   uint64_t map_ptr;
++#endif
+ 
+    uint64_t map_size;
+    void *mapped;
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index c48cd78..5f8c5ae 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1225,6 +1225,9 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
+       res = virgl_resource_create_from_opaque_handle(ctx, args->res_handle, blob.u.opaque_handle);
+       if (!res)
+          return -ENOMEM;
++#ifdef __APPLE__
++      res->map_ptr = blob.map_ptr;
++#endif
+    } else if (blob.type != VIRGL_RESOURCE_FD_INVALID) {
+       res = virgl_resource_create_from_fd(args->res_handle,
+                                           blob.type,
+@@ -1418,6 +1421,19 @@ int virgl_renderer_resource_get_map_info(uint32_t res_handle, uint32_t *map_info
+    return 0;
+ }
+ 
++#ifdef __APPLE__
++int virgl_renderer_resource_get_map_ptr(uint32_t res_handle, uint64_t *map_ptr)
++{
++   TRACE_FUNC();
++   struct virgl_resource *res = virgl_resource_lookup(res_handle);
++   if (!res)
++      return -EINVAL;
++
++  *map_ptr = res->map_ptr;
++   return 0;
++}
++#endif
++
+ int
+ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd)
+ {
+@@ -1437,6 +1453,10 @@ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd)
+       *fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM;
+       break;
+    case VIRGL_RESOURCE_OPAQUE_HANDLE:
++#ifdef __APPLE__
++      *fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_APPLE;
++      break;
++#endif
+    case VIRGL_RESOURCE_FD_INVALID:
+       /* Avoid a default case so that -Wswitch will tell us at compile time if a
+        * new virgl resource type is added without being handled here.
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 0bcafef..94eddd0 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -431,10 +431,16 @@ VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);
+ #define VIRGL_RENDERER_MAP_CACHE_WC        0x03
+ 
+ VIRGL_EXPORT int virgl_renderer_resource_get_map_info(uint32_t res_handle, uint32_t *map_info);
++#ifdef __APPLE__
++VIRGL_EXPORT int virgl_renderer_resource_get_map_ptr(uint32_t res_handle, uint64_t *map_ptr);
++#endif
+ 
+ #define VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF        0x0001
+ #define VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE        0x0002
+ #define VIRGL_RENDERER_BLOB_FD_TYPE_SHM           0x0003
++#ifdef __APPLE__
++#define VIRGL_RENDERER_BLOB_FD_TYPE_APPLE         0x0004
++#endif
+ 
+ VIRGL_EXPORT int
+ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd);

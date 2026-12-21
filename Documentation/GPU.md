@@ -43,7 +43,7 @@ Each stage is verified on the M5 before the next one starts.
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
-| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ⛔ blocked 2026-12-21: external memory is now emulated (patch), but Zink also needs `nullDescriptor`, which MoltenVK 1.4.2 lacks (below) |
+| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-21: on KosmicKrisp (not MoltenVK), Zink renders on the M5, verified pixels, but only up to OpenGL ES 2.0 / OpenGL 2.1 (no transform feedback). The desktop itself is not tried yet (below) |
 
 ### Display path (decided in stage 2b)
 
@@ -411,7 +411,7 @@ loader) in the Fedora 45 live session, Mesa 26.3.2, 4 vCPU, 4 GiB:
 Not yet tested: graphics pipelines and compute shaders (stage 5 starts
 with them), and whether Zink on Venus can run the desktop.
 
-## Stage 5: OpenGL through Zink on Venus — blocked by MoltenVK
+## Stage 5: OpenGL through Zink on Venus
 
 ### Runs 1 and 2: Zink has no external memory (live ISO, Mesa 26.3.2, 2026-12-21)
 
@@ -473,7 +473,7 @@ checks. Run 4 (patched renderer, Venus driver only):
 So the guest can now export Venus memory as a dma-buf. Zink still fell
 back to llvmpipe in runs 3 and 4, without an error message.
 
-### The blocker: MoltenVK has no `nullDescriptor`
+### Blocked on MoltenVK: no `nullDescriptor`
 
 Zink refuses to create a screen without the `nullDescriptor` feature of
 `VK_EXT_robustness2` (`zink_screen.c`: "Zink requires the nullDescriptor
@@ -511,15 +511,136 @@ Every run read back correct pixels. These runs used the same renderer, so
 the spread between them (34.1–45.5 frames/s) is run-to-run variation. Run
 3 was slower throughout, including its software-only rows.
 
-### Ways forward (not started)
+## Stage 5 on KosmicKrisp
 
-1. **A different host Vulkan driver.** Mesa now has its own Vulkan driver
-   for Metal (KosmicKrisp). Whether it offers `nullDescriptor` on the M5,
-   and whether it can stand in for MoltenVK under virglrenderer, was **not
-   checked**. The host probe answers the first question once it is built.
-2. **Desktop composition** would also need KWin to take frames from this
-   GPU. The framework's GPU (card0) refuses to import our dma-bufs (stage
-   3b), so KWin would have to copy through the CPU. Stage 3b measured that
-   copy at about 0.15 ms per 1920×1200 frame.
-3. **Vulkan-only use** works today: compute and offscreen Vulkan programs
-   (for example llama.cpp's Vulkan backend) run on the M5.
+KosmicKrisp is Mesa's own Vulkan driver for Metal. It is an ICD, so it
+needs the Khronos Vulkan loader. `scripts/build-kosmickrisp.sh` builds
+Mesa 26.3.2's KosmicKrisp, Vulkan-Headers and Vulkan-Loader v1.4.372 and
+virglrenderer into `build/third_party/prefix-kk` and `prefix-kk13`.
+
+### Host probe (`scripts/host/vk-probe.c`)
+
+| | MoltenVK 1.4.2 | KosmicKrisp (Mesa 26.3.2) |
+|---|---|---|
+| Vulkan version | 1.3 | 1.4.363 |
+| robustness2 | robustBufferAccess2 0, robustImageAccess2 1, **nullDescriptor 0** | robustBufferAccess2 1, robustImageAccess2 1, **nullDescriptor 1** |
+| memory types | 3 (0x1, 0xf, 0x11) | 1 (0xf: device-local, host-visible, coherent, cached; 12124 MiB heap) |
+| device extensions | — | 146 |
+
+KosmicKrisp also has no `VK_KHR_portability_subset`. It **does not
+advertise `VK_EXT_transform_feedback`**: not in 26.3.2, and not in Mesa
+main as of 2026-12-16 (00db82fb). `VK_EXT_custom_border_color` is only
+offered with `MESA_KK_EXPERIMENTAL=custom_border`.
+
+### Run 5: the krunkit fork on KosmicKrisp
+
+The krunkit fork links MoltenVK directly. With
+`scripts/patches/virglrenderer-vulkan-library.patch` it linked the loader
+instead (the host probe: init 0, capset 156 bytes, context created).
+
+In the guest, `zink-req-test.py` passed every check, `nullDescriptor`
+included. Venus reported Vulkan 1.3.0, 99 device extensions and a single
+12124 MiB memory type (0xf). Vulkan workloads ran:
+
+| Measure | Run 5 (fork, KosmicKrisp) | Stage 4c (fork, MoltenVK) |
+|---|---|---|
+| 64 MiB GPU fill, first (correct) | 31.44 ms | — |
+| 64 MiB GPU fill, median | 1.19 ms (56.5 GB/s) | 1.56 ms |
+| submit to fence, median / p90 | 70 / 80 µs | 73 µs |
+| CPU write / read, mapped memory | 38.5 / 3.4 GB/s | — |
+
+Zink still fell back to llvmpipe without a message. A gdb session in
+the guest to find where was not possible: gdb stops at `run` with "Unable
+to fetch SVE/SSVE vector length". Reading Mesa 26.3.2's `zink_screen.c`
+showed that Zink also requires `VK_KHR_maintenance5` unless the device
+reports Vulkan 1.4. The fork's Venus protocol is older than
+maintenance5, so Venus could not offer it.
+
+### Runs 8–11: virglrenderer 1.3.0 with the in-process Venus context
+
+Upstream virglrenderer 1.3.0 knows maintenance5 and Vulkan 1.4, but runs
+Venus only in its separate render server, which shares memory by fd.
+`scripts/patches/virglrenderer-1.3.0-macos/` ports the fork onto 1.3.0
+as seven patches (`git am`):
+
+1. a `render-server` meson option, so Venus builds without it (ours);
+2. – 5. the krunkit fork's nanosleep, in-process Venus context, macOS
+   map-sharing model and a cast (Sergio Lopez, conflicts resolved);
+6. the API changes between the fork and 1.3.0: the capset ID, the
+   two-argument `vkr_get_capset`, no SHM import on macOS, and Map/Unmap
+   through the device's dispatch table (ours);
+7. the external-memory emulation of runs 3 and 4 (ours).
+
+It is built with `-Dvulkan-dload=false` (the default dlopens
+`libvulkan.so.1`, a Linux name) and linked to the loader. The series
+was checked to reproduce the tested tree exactly. Host probe: init 0,
+capset 160 bytes (Venus protocol 1.4.334), context created.
+
+Run 8, in the guest:
+
+* `zink-req-test.py`: every check passed. Venus now reports Vulkan
+  1.4.334 and 137 device extensions.
+* Vulkan workloads: 64 MiB fill first 13.75 ms (correct), median 1.46 ms
+  (46.0 GB/s); submit to fence median 70 µs, p90 78 µs; CPU write / read
+  50.6 / 4.7 GB/s.
+* **Zink created a screen on Venus.** It warned that
+  `VK_EXT_custom_border_color` was missing. Creating an OpenGL ES 3
+  context failed (`EGL_BAD_MATCH`, 0x3009).
+
+Run 9 added `MESA_KK_EXPERIMENTAL=custom_border` on the host, and the
+warning went away. The renderer string was `zink Vulkan 1.4(Virtio-GPU
+Venus (Apple M5) (MESA_KOSMICKRISP))`. Zink offered OpenGL ES 2.0
+(GLSL ES 1.0.16) and OpenGL 2.1 (GLSL 1.20). ES 3 still failed.
+
+The cause is transform feedback. Without `VK_EXT_transform_feedback`
+Zink has no stream-output buffers, so it limits itself to OpenGL 2.1 and
+ES 2.0. KosmicKrisp does not offer the extension, so this limit holds on
+this host stack until KosmicKrisp adds it.
+
+### Zink against llvmpipe, OpenGL ES 2.0 (run 11)
+
+`zink-gl-test.py` now falls back to an ES 2.0 workload (GLSL ES 1.00)
+when there is no ES 3 context. Every frame it times can be checked
+against a CPU reference: the heavy shader at 8 points, and 20 blended
+layers against the exact sum. In run 11 **every check matched**, for
+both Zink runs and both llvmpipe runs. 1920×1080, 4 vCPU:
+
+| Measure | Zink run 1 | Zink run 2 | llvmpipe run 1 | llvmpipe run 2 |
+|---|---|---|---|---|
+| heavy shader, one frame at a time including readback (median of 20) | **3.22 ms** | **3.17 ms** | 117.46 ms | 122.03 ms |
+| 20 blended layers, per frame | **0.77 ms** | **0.44 ms** | 38.40 ms | 39.21 ms |
+| `glReadPixels` | 0.77 ms | 0.76 ms | 0.25 ms | 0.24 ms |
+
+So the heavy shader runs about 37 times faster on the M5 than on
+llvmpipe, and blending about 50–90 times faster. Reading pixels back
+costs 0.5 ms more through Venus.
+
+The test also times the heavy shader as a batch of 60 frames with no
+readback between them. Zink took 0.07–0.09 ms per frame there, against
+21–23 ms for llvmpipe. **That Zink number is not a valid measure.** Each
+of those frames is one opaque full-screen draw. Apple's tile-based GPU
+can discard hidden surfaces, so it probably shades only the last of the
+60 draws. The one-frame-at-a-time row is the one to use.
+
+Host counters for run 11: 329 SUBMIT_3D, 126 fences, 19 renderer blobs
+(61,964,288 bytes), 10 contexts created and destroyed, no error lines.
+
+### Not yet tested
+
+* **The KDE desktop.** KWin normally needs OpenGL ES 3 or OpenGL 3.
+  Whether it runs on ES 2.0 was not tried.
+* **Composition.** KWin would also have to show frames from this
+  render-only GPU on the framework's display (card0), which refuses our
+  dma-bufs (stage 3b). It would have to copy through the CPU, about
+  0.15 ms per 1920×1200 frame (stage 3b).
+* **Stability.** No run went on for more than a few minutes. Custom
+  border colours are an experimental option in KosmicKrisp.
+
+### Ways forward
+
+1. **KDE on ES 2.0.** Try KWin with Zink in the live ISO, then on the
+   installed system.
+2. **Transform feedback.** GL 3 / ES 3 needs `VK_EXT_transform_feedback`
+   in KosmicKrisp, which is upstream Mesa work, not ours.
+3. **Vulkan-only use** works now on either driver: compute and offscreen
+   Vulkan programs (for example llama.cpp's Vulkan backend) run on the M5.

@@ -4,16 +4,20 @@
 #
 #   KosmicKrisp     Mesa's Vulkan driver for Metal (an ICD, Vulkan 1.4)
 #   Vulkan loader   Khronos Vulkan-Loader and Vulkan-Headers, to load it
-#   virglrenderer   the patched krunkit fork, linked to the loader instead
-#                   of MoltenVK (-Dvulkan-library=vulkan)
+#   virglrenderer   upstream 1.3.0 with scripts/patches/virglrenderer-1.3.0-macos
+#                   (the krunkit in-process Venus context ported to 1.3.0, plus
+#                   our external-memory emulation), linked to the loader; it
+#                   goes to build/third_party/prefix-kk13. 1.3.0 is needed
+#                   because the krunkit fork's Venus protocol has no
+#                   VK_KHR_maintenance5, which Zink requires.
 #
-# Run scripts/build-venus-deps.sh first: it fetches and patches the fork and
-# builds libepoxy. Needs Homebrew's llvm, libclc, spirv-llvm-translator,
+# Run scripts/build-venus-deps.sh first: it builds libepoxy. Needs Homebrew's llvm, libclc, spirv-llvm-translator,
 # spirv-tools and cmake (KosmicKrisp's own build requirements); this script
 # checks for them and does not install anything outside build/third_party.
 #
-# Use: HYPERVISOR_VIRGL_LIBRARY=build/third_party/prefix-kk/lib/libvirglrenderer.dylib
+# Use: HYPERVISOR_VIRGL_LIBRARY=build/third_party/prefix-kk13/lib/libvirglrenderer.dylib
 #      VK_DRIVER_FILES=build/third_party/prefix-kk/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+#      MESA_KK_EXPERIMENTAL=custom_border   (Zink warns without custom border colours)
 set -euo pipefail
 
 ROOT="${HYPERVISOR_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -21,15 +25,18 @@ TP="$ROOT/build/third_party"
 SRC="$TP/src"
 PREFIX="$TP/prefix"          # MoltenVK variant (libepoxy comes from here)
 KK="$TP/prefix-kk"
+KK13="$TP/prefix-kk13"       # virglrenderer 1.3.0 + series
 VENV="$TP/venv-kk"
 
 MESA_TAG="mesa-26.3.2"
 VULKAN_TAG="v1.4.372"
+VIRGL_TAG="1.3.0"
+SERIES="$ROOT/scripts/patches/virglrenderer-1.3.0-macos"
 
 step() { printf '\n== %s\n' "$*"; }
 
 step "requirements"
-[ -d "$SRC/virgl-krunkit" ] && [ -f "$PREFIX/lib/pkgconfig/epoxy.pc" ] || {
+[ -f "$PREFIX/lib/pkgconfig/epoxy.pc" ] || {
     echo "run scripts/build-venus-deps.sh first"; exit 1; }
 missing=()
 for formula in llvm libclc spirv-llvm-translator spirv-tools cmake; do
@@ -75,16 +82,22 @@ if [ ! -f "$KK/lib/libvulkan.1.dylib" ]; then
     done
 fi
 
-step "virglrenderer on the Vulkan loader"
-if [ ! -f "$KK/lib/libvirglrenderer.dylib" ]; then
-    [ -d "$SRC/virgl-krunkit/build-kk" ] || PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" meson setup \
-        "$SRC/virgl-krunkit/build-kk" "$SRC/virgl-krunkit" \
-        --prefix "$KK" --libdir lib --buildtype release \
-        -Dvenus=true -Drender-server=false -Dplatforms= -Ddrm=disabled -Dvideo=false -Dtests=false \
-        -Dvulkan-library=vulkan -Dc_args="-I$KK/include" \
+step "virglrenderer $VIRGL_TAG with the macOS series, on the Vulkan loader"
+V="$SRC/virgl-mac13"
+if [ ! -d "$V" ]; then
+    git clone -q --branch "$VIRGL_TAG" https://gitlab.freedesktop.org/virgl/virglrenderer.git "$V"
+    git -C "$V" checkout -q -b mac13
+    git -C "$V" -c user.name=build -c user.email=build@localhost am -q "$SERIES"/*.patch
+fi
+git -C "$V" log --oneline -8
+if [ ! -f "$KK13/lib/libvirglrenderer.dylib" ]; then
+    [ -d "$V/build" ] || PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$KK/lib/pkgconfig" meson setup \
+        "$V/build" "$V" --prefix "$KK13" --libdir lib --buildtype release \
+        -Dvenus=true -Drender-server=false -Dplatforms= -Ddrm-renderers= -Dvideo=false \
+        -Dtests=false -Dvulkan-dload=false -Dc_args="-I$KK/include" \
         -Dc_link_args="-L$KK/lib -Wl,-rpath,$KK/lib -Wl,-rpath,$PREFIX/lib"
-    meson compile -C "$SRC/virgl-krunkit/build-kk"
-    meson install -C "$SRC/virgl-krunkit/build-kk"
+    meson compile -C "$V/build"
+    meson install -C "$V/build"
 fi
 
 step "host probe (scripts/host/vk-probe.c) on KosmicKrisp"
@@ -92,5 +105,5 @@ ICD="$KK/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"
 clang -Wall -O1 -I"$KK/include" "$ROOT/scripts/host/vk-probe.c" -L"$KK/lib" -lvulkan \
     -Wl,-rpath,"$KK/lib" -o "$TP/vk-probe-kk"
 VK_DRIVER_FILES="$ICD" "$TP/vk-probe-kk"
-echo "done: $KK"
-echo "HYPERVISOR_VIRGL_LIBRARY=$KK/lib/libvirglrenderer.dylib VK_DRIVER_FILES=$ICD"
+echo "done: $KK13"
+echo "HYPERVISOR_VIRGL_LIBRARY=$KK13/lib/libvirglrenderer.dylib VK_DRIVER_FILES=$ICD MESA_KK_EXPERIMENTAL=custom_border"

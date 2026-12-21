@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hv <hv@localhost>
+Date: Mon, 21 Dec 2026 22:13:18 +1030
+Subject: [PATCH 6/7] Build in-process venus against 1.3.0 on macOS
+
+---
+ src/venus/vkr_context.c       | 4 ++++
+ src/venus/vkr_device_memory.c | 4 ++--
+ src/venus_context.c           | 5 +++--
+ 3 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index e333929..eda6d45 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -406,7 +406,11 @@ vkr_context_import_resource(struct vkr_context *ctx,
+                             uint64_t size)
+ {
+    if (fd_type == VIRGL_RESOURCE_FD_SHM)
++#ifdef __APPLE__
++      return false; /* no fd-backed shm on macOS: shm blobs are created here */
++#else
+       return vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
++#endif
+ 
+    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+ }
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 32e213b..81f8177 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -395,7 +395,7 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+ 
+ #ifdef __APPLE__
+    if (mem->exported) {
+-      vkUnmapMemory(mem->device->base.handle.device, mem->base.handle.device_memory);
++      mem->device->proc_table.UnmapMemory(mem->device->base.handle.device, mem->base.handle.device_memory);
+    }
+ #endif
+ 
+@@ -565,7 +565,7 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+    } else {
+ #ifdef __APPLE__
+       void *ptr;
+-      if (vkMapMemory(mem->device->base.handle.device, mem->base.handle.device_memory,
++      if (mem->device->proc_table.MapMemory(mem->device->base.handle.device, mem->base.handle.device_memory,
+                       0, mem->allocation_size, 0, &ptr) != VK_SUCCESS) {
+          vkr_log("vkMapMemory failed");
+          return false;
+diff --git a/src/venus_context.c b/src/venus_context.c
+index 33559c9..051d4a1 100644
+--- a/src/venus_context.c
++++ b/src/venus_context.c
+@@ -1,4 +1,5 @@
+ #include "venus_context.h"
++#include "virtgpu_drm.h"
+ 
+ #include "util/hash_table.h"
+ 
+@@ -460,8 +461,8 @@ size_t
+ venus_get_capset(uint32_t set, void *caps)
+ {
+    switch (set) {
+-   case VIRGL_RENDERER_CAPSET_VENUS:
+-      return vkr_get_capset(caps);
++   case VIRTGPU_DRM_CAPSET_VENUS:
++      return vkr_get_capset(caps, 0);
+    default:
+       break;
+    }

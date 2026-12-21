@@ -1,0 +1,248 @@
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+index 9e466f8..57266e8 100644
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -37,6 +37,9 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+     * vkr_physical_device_init_memory_properties as well.
+     */
+ 
++#ifdef __APPLE__
++   vkr_apple_strip_external_memory(args->pCreateInfo->pNext);
++#endif
+    vkr_buffer_create_and_add(dispatch->data, args);
+ }
+ 
+@@ -140,6 +143,9 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
++#ifdef __APPLE__
++   vkr_apple_strip_external_memory(args->pInfo->pCreateInfo->pNext);
++#endif
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
+ }
+diff --git a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+index c383597..34a86ca 100644
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -203,6 +203,45 @@ vkr_find_struct(const void *chain, VkStructureType type)
+    return NULL;
+ }
+ 
++#ifdef __APPLE__
++/*
++ * MoltenVK has no fd or dma-buf external memory. The guest is still told it
++ * has (vkr_physical_device_init_extensions), because Zink needs
++ * VK_KHR_external_memory_fd for any DRM screen. Memory the guest exports is
++ * shared through mapped pointers instead (vkr_device_memory_export_blob), so
++ * these handle types must never reach MoltenVK: they are cleared from every
++ * structure in the chain.
++ */
++#define VKR_APPLE_EMULATED_HANDLE_TYPES                                                  \
++   (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
++
++static inline void
++vkr_apple_strip_external_memory(const void *chain)
++{
++   for (VkBaseOutStructure *s = (VkBaseOutStructure *)chain; s; s = s->pNext) {
++      switch (s->sType) {
++      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO:
++         ((VkExternalMemoryBufferCreateInfo *)s)->handleTypes &= ~VKR_APPLE_EMULATED_HANDLE_TYPES;
++         break;
++      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO:
++         ((VkExternalMemoryImageCreateInfo *)s)->handleTypes &= ~VKR_APPLE_EMULATED_HANDLE_TYPES;
++         break;
++      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
++         ((VkExportMemoryAllocateInfo *)s)->handleTypes &= ~VKR_APPLE_EMULATED_HANDLE_TYPES;
++         break;
++      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO: {
++         VkPhysicalDeviceExternalImageFormatInfo *info = (VkPhysicalDeviceExternalImageFormatInfo *)s;
++         if (info->handleType & VKR_APPLE_EMULATED_HANDLE_TYPES)
++            info->handleType = 0;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++}
++#endif
++
+ /*
+  * Find struct in the pNext of chain and return its previous struct.
+  */
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index c6a77b7..f093df0 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -84,6 +84,26 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+ 
++#ifdef __APPLE__
++   /* Emulated extensions (vkr_apple_strip_external_memory) are not MoltenVK's. */
++   const char **apple_exts = malloc(sizeof(*apple_exts) * (args->pCreateInfo->enabledExtensionCount + 1));
++   if (!apple_exts) {
++      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++   }
++   uint32_t apple_count = 0;
++   for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
++      const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
++      if (!physical_dev->KHR_external_memory_fd && !strcmp(name, "VK_KHR_external_memory_fd"))
++         continue;
++      if (!physical_dev->EXT_external_memory_dma_buf && !strcmp(name, "VK_EXT_external_memory_dma_buf"))
++         continue;
++      apple_exts[apple_count++] = name;
++   }
++   ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = apple_exts;
++   ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = apple_count;
++#endif
++
+    /* append extensions for our own use */
+    const char **exts = NULL;
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
+@@ -94,6 +114,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+          args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++#ifdef __APPLE__
++         free(apple_exts);
++#endif
+          return;
+       }
+       for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
+@@ -116,6 +139,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    if (!dev) {
+       args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+       free(exts);
++#ifdef __APPLE__
++      free(apple_exts);
++#endif
+       return;
+    }
+ 
+@@ -124,6 +150,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                               &dev->base.handle.device);
+    if (args->ret != VK_SUCCESS) {
+       free(exts);
++#ifdef __APPLE__
++      free(apple_exts);
++#endif
+       free(dev);
+       return;
+    }
+@@ -135,6 +164,9 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                               args->pCreateInfo->enabledExtensionCount);
+ 
+    free(exts);
++#ifdef __APPLE__
++   free(apple_exts);
++#endif
+ 
+    args->ret = vkr_device_create_queues(ctx, dev, args->pCreateInfo->queueCreateInfoCount,
+                                         args->pCreateInfo->pQueueCreateInfos);
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index f8e16ea..b2c21fb 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -149,6 +149,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    struct vkr_physical_device *physical_dev = dev->physical_device;
+ 
+    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
++#ifdef __APPLE__
++   /* Exported memory is shared through its mapped pointer. */
++   vkr_apple_strip_external_memory(alloc_info->pNext);
++#endif
+    const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+    if (unlikely(mem_type_index >= physical_dev->memory_properties.memoryTypeCount)) {
+       args->ret = VK_ERROR_UNKNOWN;
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index 080b442..0f0a303 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -31,6 +31,9 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+     * situation because the app does not consider the memory external.
+     */
+ 
++#ifdef __APPLE__
++   vkr_apple_strip_external_memory(args->pCreateInfo->pNext);
++#endif
+    vkr_image_create_and_add(dispatch->data, args);
+ }
+ 
+@@ -195,6 +198,9 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
++#ifdef __APPLE__
++   vkr_apple_strip_external_memory(args->pInfo->pCreateInfo->pNext);
++#endif
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
+ }
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 5792337..f2d631c 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -253,6 +253,28 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev,
+          physical_dev->KHR_external_fence_fd = false;
+    }
+ 
++#ifdef __APPLE__
++   /* Emulated external memory: see vkr_apple_strip_external_memory. */
++   static const char *const emulated[] = { "VK_KHR_external_memory_fd",
++                                           "VK_EXT_external_memory_dma_buf" };
++   VkExtensionProperties *grown = realloc(exts, sizeof(*exts) * (advertised_count + 2));
++   if (grown) {
++      exts = grown;
++      for (uint32_t e = 0; e < 2; e++) {
++         bool present = false;
++         for (uint32_t i = 0; i < advertised_count; i++)
++            present |= !strcmp(exts[i].extensionName, emulated[e]);
++         const uint32_t spec_ver = vkr_extension_get_spec_version(emulated[e]);
++         if (present || !spec_ver)
++            continue;
++         VkExtensionProperties *props = &exts[advertised_count++];
++         memset(props, 0, sizeof(*props));
++         strcpy(props->extensionName, emulated[e]);
++         props->specVersion = spec_ver;
++      }
++   }
++#endif
++
+    physical_dev->extensions = exts;
+    physical_dev->extension_count = advertised_count;
+ }
+@@ -601,6 +623,9 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+    struct vn_command_vkGetPhysicalDeviceImageFormatProperties2 *args)
+ {
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
++#ifdef __APPLE__
++   vkr_apple_strip_external_memory(args->pImageFormatInfo->pNext);
++#endif
+    args->ret = vkGetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+ }
+@@ -621,6 +646,20 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+    struct vn_command_vkGetPhysicalDeviceExternalBufferProperties *args)
+ {
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
++#ifdef __APPLE__
++   /* Any buffer memory can be exported through its mapped pointer. Nothing
++    * can be imported: there is no fd to import from. */
++   const VkExternalMemoryHandleTypeFlagBits handle_type =
++      args->pExternalBufferInfo->handleType;
++   if (handle_type & VKR_APPLE_EMULATED_HANDLE_TYPES) {
++      VkExternalMemoryProperties *props =
++         &args->pExternalBufferProperties->externalMemoryProperties;
++      props->externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++      props->exportFromImportedHandleTypes = handle_type;
++      props->compatibleHandleTypes = handle_type;
++      return;
++   }
++#endif
+    vkGetPhysicalDeviceExternalBufferProperties(
+       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
+ }

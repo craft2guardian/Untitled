@@ -6,7 +6,8 @@
 #   MoltenVK        the official KhronosGroup release (Vulkan on Metal)
 #   libepoxy        virglrenderer requires it even when only Venus is used
 #   virglrenderer   the krunkit fork, which adds the macOS memory path
-#                   (host-visible Vulkan memory exported as a mapped pointer)
+#                   (host-visible Vulkan memory exported as a mapped pointer),
+#                   with scripts/patches/virglrenderer-*.patch applied
 #
 # Re-running is safe: finished steps are skipped. Delete build/third_party to
 # start over. Needs network access to github.com and gitlab.freedesktop.org.
@@ -66,10 +67,22 @@ if [ ! -f "$PREFIX/lib/pkgconfig/epoxy.pc" ]; then
 fi
 
 step "virglrenderer $VIRGL_TAG (Venus only)"
-if [ ! -f "$PREFIX/lib/libvirglrenderer.dylib" ]; then
-    [ -d "$SRC/virgl-krunkit" ] || git clone -q --depth 1 --branch "$VIRGL_TAG" "$VIRGL_REPO" "$SRC/virgl-krunkit"
-    git -C "$SRC/virgl-krunkit" rev-parse HEAD
-    PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" meson setup "$SRC/virgl-krunkit/build" "$SRC/virgl-krunkit" \
+[ -d "$SRC/virgl-krunkit" ] || git clone -q --depth 1 --branch "$VIRGL_TAG" "$VIRGL_REPO" "$SRC/virgl-krunkit"
+git -C "$SRC/virgl-krunkit" rev-parse HEAD
+# Our patches (scripts/patches), applied once each; a newly applied one forces a rebuild.
+patched=0
+for patch in "$ROOT"/scripts/patches/virglrenderer-*.patch; do
+    if git -C "$SRC/virgl-krunkit" apply --reverse --check "$patch" 2>/dev/null; then
+        echo "already applied: $(basename "$patch")"
+    else
+        git -C "$SRC/virgl-krunkit" apply "$patch"
+        echo "applied: $(basename "$patch")"
+        patched=1
+    fi
+done
+if [ ! -f "$PREFIX/lib/libvirglrenderer.dylib" ] || [ $patched = 1 ]; then
+    [ -d "$SRC/virgl-krunkit/build" ] || PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" meson setup \
+        "$SRC/virgl-krunkit/build" "$SRC/virgl-krunkit" \
         --prefix "$PREFIX" --libdir lib --buildtype release \
         -Dvenus=true -Drender-server=false -Dplatforms= -Ddrm=disabled -Dvideo=false -Dtests=false \
         -Dc_args="-I$PREFIX/include" -Dc_link_args="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib"

@@ -43,6 +43,12 @@ int main(void) {
         }
         printf("\n");
         free(e);
+        // Zink refuses to start without nullDescriptor (Documentation/GPU.md, stage 5).
+        VkPhysicalDeviceRobustness2FeaturesEXT rb2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT };
+        VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rb2 };
+        vkGetPhysicalDeviceFeatures2(pd[i], &f2);
+        printf("  robustness2: robustBufferAccess2 %u robustImageAccess2 %u nullDescriptor %u\n",
+               rb2.robustBufferAccess2, rb2.robustImageAccess2, rb2.nullDescriptor);
     }
     vkDestroyInstance(inst, NULL);
     return 0;

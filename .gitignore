@@ -10,3 +10,4 @@ DerivedData/
 *.raw
 *.fd
 *.vzvmsave
+__pycache__/

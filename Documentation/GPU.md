@@ -763,8 +763,11 @@ Runs 18 and 19 used virglrenderer 0001–0010 with this driver.
   idle. The main thread was in its run loop, and every Venus ring, ring
   monitor and queue thread was waiting on a condition variable, so the
   host had no work queued. The Virtualization.framework process was at
-  27% CPU, so the guest was still running. The end of run 19 was not
-  recorded: the Mac went to sleep during it.
+  27% CPU, so the guest was still running. Run 19 ended at its 600 s
+  timeout, with no error lines on the host. Host counters: 9,256
+  SUBMIT_3D (652 in run 17), 145 renderer blobs (208 MB), 15 contexts,
+  4,489 fences signalled. No guest output after the stall says what the
+  guest was doing.
 
 **Run 16, crash report.** The macOS crash report for run 16 shows
 EXC_BREAKPOINT (SIGTRAP) in Virtualization.framework's VM XPC process,

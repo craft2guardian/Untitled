@@ -726,6 +726,51 @@ This comes from reading the source; it was not tested.
   the host driver renders to linear images, and run 16 ended as described
   above while it was applied.
 
+### Runs 18 and 19: linear render targets in KosmicKrisp (experimental)
+
+`scripts/patches/mesa-26.3.2-kosmickrisp/0001-kosmickrisp-experimental-linear-render-targets.diff`
+adds a KosmicKrisp experimental flag, `linear_render_target`
+(`MESA_KK_EXPERIMENTAL=custom_border,linear_render_target`). With the
+flag set, LINEAR images get `COLOR_ATTACHMENT` and blending, and image
+views of linear images skip the 2D-array view that input attachments
+use. LINEAR is still refused for depth/stencil and input attachments.
+Zink does not ask for input-attachment usage on shared linear images.
+`scripts/build-kosmickrisp.sh` does **not** apply this patch; it was
+applied by hand to the Mac's Mesa tree for these runs.
+
+`kk-linear-probe` on the patched driver, with the flag set:
+
+| Query | Stock | Patched, flag on |
+|---|---|---|
+| LINEAR format features (B8G8R8A8_UNORM) | 0x1d403, no colour attachment | 0x1dd83, colour attachment and blend |
+| LINEAR colour + sampled + transfer image | −11 (format not supported) | 0 (supported) |
+| Same, mutable format | −11 | 0 |
+| Same, plus input attachment | −11 | −11 |
+
+Runs 18 and 19 used virglrenderer 0001–0010 with this driver.
+
+* `zink-gbm-test.py`: `gbm_bo_get_fd` still **fails**. Why is not known
+  yet.
+* glmark2 `--validate` on Zink passes, and the KWin log no longer shows
+  "importing the supplied dmabufs failed". Client buffers allocated with
+  modifiers now import into KWin.
+* KWin still presented no frames before glmark2 started.
+* In both runs the guest stopped producing output at the start of the
+  timed fullscreen glmark2 run (about 5 minutes in). In run 18 `hvctl`
+  ended with SIGKILL (exit 137) before its own timeout. The sender is
+  not known, and the macOS log has no memory-pressure (jetsam) entry for
+  it. In run 19, `sample` of `hvctl` during the stall showed every thread
+  idle. The main thread was in its run loop, and every Venus ring, ring
+  monitor and queue thread was waiting on a condition variable, so the
+  host had no work queued. The Virtualization.framework process was at
+  27% CPU, so the guest was still running. The end of run 19 was not
+  recorded: the Mac went to sleep during it.
+
+**Run 16, crash report.** The macOS crash report for run 16 shows
+EXC_BREAKPOINT (SIGTRAP) in Virtualization.framework's VM XPC process,
+inside an XPC event handler. That is a framework assertion, not a crash
+in our code or in virglrenderer.
+
 ### Not yet tested
 
 * **Composition onto the framework's display (card0).** Even with frames,
@@ -738,7 +783,9 @@ This comes from reading the source; it was not tested.
 
 1. **Linear render targets in KosmicKrisp.** Make LINEAR colour attachments
    possible, with input attachments that do not use texture arrays for
-   them. This is driver work in Mesa.
+   them. This is driver work in Mesa. A first experimental patch is described above
+   (runs 18 and 19). It gets client buffers into KWin, but the export
+   still fails and the guest stalls in a long fullscreen run.
 2. **Optimal images behind the LINEAR modifier.** Every user of these
    buffers is a Venus context in the same host process with the same
    driver. The host could therefore back LINEAR-modifier images with

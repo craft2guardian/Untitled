@@ -34,6 +34,10 @@ usage: hvctl <command> [options]
                                --probe-capture saves what the guest wrote to
                                the console probe; --gpu-snapshot saves what
                                the gpu probe showed last, as PNG.
+  boot-iso --iso PATH [--cpus N] [--memory-mib N] [--timeout SECONDS]
+           [--probe-virtio LIST] [--probe-capture PATH] [--gpu-snapshot PATH]
+                               EFI-boot an ISO (read-only) in a throwaway VM
+                               with no disk, e.g. a live desktop image.
 
 Console: when attached to a terminal, input is raw. Press Ctrl-] to detach
 (a graceful stop is requested; press Ctrl-] again to force stop).
@@ -275,6 +279,35 @@ func cmdBootKernel(_ args: Arguments) async throws -> Int32 {
 }
 
 @MainActor
+func cmdBootISO(_ args: Arguments) async throws -> Int32 {
+    guard let iso = args.options["iso"] else { throw CLIError("boot-iso needs --iso") }
+    let isoPath = URL(fileURLWithPath: iso).standardizedFileURL.path
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("hvctl-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let probes = try args.options["probe-virtio"].map(ExperimentalVirtioDevice.parseList) ?? []
+    let timeout = try args.int("timeout").map(TimeInterval.init)
+    let manager = VMManager(registry: VMRegistry(rootURL: root),
+                            factory: StandardBackendFactory(experimentalDevices: probes))
+    let config = VMConfiguration(
+        name: "iso-test",
+        guestOS: .genericLinux,
+        cpuCount: try args.int("cpus") ?? 4,
+        memoryBytes: UInt64(try args.int("memory-mib") ?? 4096) * ByteSize.mib,
+        boot: .efi,
+        disks: [],
+        installMedia: InstallMediaConfiguration(path: isoPath, attached: true),
+        network: NetworkConfiguration(mode: .nat, macAddress: MACAddress.randomLocallyAdministered()),
+        devices: DeviceOptions(serialConsole: true, entropy: true, memoryBalloon: false, audioOutput: false, clipboardSharing: false))
+    let bundle = try manager.create(config)
+    let status = try await runAttached(manager: manager, id: bundle.id, timeout: timeout)
+    if !probes.isEmpty {
+        reportProbes(manager.session(for: bundle.id)?.backend, capturePath: args.options["probe-capture"],
+                     snapshotPath: args.options["gpu-snapshot"])
+    }
+    return status
+}
+
+@MainActor
 func reportProbes(_ backend: VMBackend?, capturePath: String?, snapshotPath: String?) {
     #if canImport(Virtualization)
     guard let logs = (backend as? VZBackend)?.probeLogs, !logs.isEmpty else {
@@ -403,6 +436,7 @@ Task { @MainActor in
         case "detach-media": try cmdDetach(args)
         case "run": status = try await cmdRun(args)
         case "boot-kernel": status = try await cmdBootKernel(args)
+        case "boot-iso": status = try await cmdBootISO(args)
         case "help", "-h", "--help": print(usage)
         default: printErr("unknown command '\(argv[1])'\n"); print(usage); status = 64
         }

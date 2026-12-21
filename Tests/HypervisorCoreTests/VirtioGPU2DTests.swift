@@ -233,7 +233,23 @@ final class VirtioGPU2DTests: XCTestCase {
         var w = GPUWriter()
         w.u32(GPU.Command.updateCursor.rawValue); w.u32(0); w.u64(0); w.u32(0); w.u32(0)
         w.u32(0); w.u32(100); w.u32(200); w.u32(0); w.u32(7); w.u32(1); w.u32(2); w.u32(0)
+        var changes = 0
+        gpu.onCursorChange = { changes += 1 }
         XCTAssertEqual(responseType(gpu.handleCursor(w.bytes)), GPU.Response.okNoData.rawValue)
         XCTAssertEqual(gpu.cursor, GPU.CursorState(resourceID: 7, x: 100, y: 200, hotX: 1, hotY: 2))
+        XCTAssertEqual(changes, 1)
+        XCTAssertNil(gpu.cursorImage(), "resource 7 does not exist")
+
+        XCTAssertEqual(create(7, .b8g8r8a8, width: 64, height: 64), .okNoData)
+        let image = gpu.cursorImage()
+        XCTAssertEqual(image?.width, 64)
+        XCTAssertEqual(image?.format, .b8g8r8a8)
+
+        var move = GPUWriter()
+        move.u32(GPU.Command.moveCursor.rawValue); move.u32(0); move.u64(0); move.u32(0); move.u32(0)
+        move.u32(0); move.u32(5); move.u32(6); move.u32(0); move.u32(0); move.u32(0); move.u32(0); move.u32(0)
+        _ = gpu.handleCursor(move.bytes)
+        XCTAssertEqual(gpu.cursor, GPU.CursorState(resourceID: 7, x: 5, y: 6, hotX: 1, hotY: 2))
+        XCTAssertEqual(changes, 2)
     }
 }

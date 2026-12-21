@@ -27,6 +27,8 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
     private var lastStopError: String?
     private var saveRestoreSupported = false
     private let displayViews = NSHashTable<VZVirtualMachineView>.weakObjects()
+    /// Our virtio-gpu's frame views (GPUFrameView, macOS 27), one per display view.
+    private let gpuOverlays = NSHashTable<NSView>.weakObjects()
     private let experimentalDevices: Set<ExperimentalVirtioDevice>
     private var probes: [AnyObject] = []
     /// What each experimental custom device saw (empty unless enabled).
@@ -103,6 +105,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         lastStopError = nil
         state = .stopped
         for view in displayViews.allObjects { view.virtualMachine = vm }
+        attachGPUOverlays()
     }
 
     // MARK: Lifecycle
@@ -243,7 +246,31 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         view.capturesSystemKeys = true
         view.automaticallyReconfiguresDisplay = configuration?.display.automaticallyReconfigures ?? true
         displayViews.add(view)
+        addGPUOverlay(to: view)
         return view
+    }
+
+    /// With our experimental virtio-gpu, the framework's view shows no image
+    /// (the framework has no GPU), but it still takes keyboard and pointer
+    /// input. Our frames are drawn on top of it.
+    private func addGPUOverlay(to view: VZVirtualMachineView) {
+        #if compiler(>=6.4)
+        guard #available(macOS 27, *), experimentalDevices.contains(.gpu) else { return }
+        let overlay = GPUFrameView(frame: view.bounds)
+        overlay.autoresizingMask = [.width, .height]
+        view.addSubview(overlay)
+        gpuOverlays.add(overlay)
+        overlay.attach(probes.lazy.compactMap { $0 as? VirtioGPUProbe }.first)
+        #endif
+    }
+
+    /// Points existing overlays at the GPU of a newly prepared machine.
+    private func attachGPUOverlays() {
+        #if compiler(>=6.4)
+        guard #available(macOS 27, *) else { return }
+        let gpu = probes.lazy.compactMap { $0 as? VirtioGPUProbe }.first
+        for case let overlay as GPUFrameView in gpuOverlays.allObjects { overlay.attach(gpu) }
+        #endif
     }
 
     // MARK: Helpers

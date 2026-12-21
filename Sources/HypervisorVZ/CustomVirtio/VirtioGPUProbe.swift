@@ -31,13 +31,19 @@ final class VirtioGPUProbe: CustomVirtioProbe {
     private let memory = VZGuestMemory()
     private let gpu: VirtioGPU2D
     private var loggedErrors = 0
+    /// Called on the device queue when the scanout or cursor changes.
+    private var changeHandler: (() -> Void)?
 
     init(display: DisplayConfiguration) {
         gpu = VirtioGPU2D(memory: memory,
                           displayWidth: UInt32(clamping: display.widthPixels),
                           displayHeight: UInt32(clamping: display.heightPixels))
         super.init(.gpu)
-        gpu.onFlush = { [log] _ in log.add("scanout flushes") }
+        gpu.onFlush = { [unowned self] _ in
+            log.add("scanout flushes")
+            changeHandler?()
+        }
+        gpu.onCursorChange = { [unowned self] in changeHandler?() }
     }
 
     override func describe(_ c: VZCustomVirtioDeviceConfiguration) {
@@ -106,6 +112,22 @@ final class VirtioGPUProbe: CustomVirtioProbe {
     /// A copy of the scanout, taken on the device queue.
     func snapshot() -> VirtioGPU2D.Frame? {
         deviceQueue.sync { gpu.snapshot() }
+    }
+
+    /// Scanout, cursor image and cursor state, copied together.
+    func snapshotWithCursor() -> (frame: VirtioGPU2D.Frame?, cursor: VirtioGPU2D.Frame?, state: VirtioGPU2D.CursorState) {
+        deviceQueue.sync { (gpu.snapshot(), gpu.cursorImage(), gpu.cursor) }
+    }
+
+    /// Sets the handler called (on the device queue) after each scanout
+    /// flush or cursor change. The display coalesces these.
+    func setChangeHandler(_ handler: (() -> Void)?) {
+        deviceQueue.async { self.changeHandler = handler }
+    }
+
+    /// Adds a host-measured display statistic to the report.
+    func record(_ key: String, _ amount: Int = 1) {
+        log.add(key, amount)
     }
 }
 #endif

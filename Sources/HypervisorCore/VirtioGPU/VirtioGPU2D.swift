@@ -129,6 +129,8 @@ public final class VirtioGPU2D {
     /// Called after RESOURCE_FLUSH on the resource shown on the scanout,
     /// with the flushed rectangle in scanout coordinates.
     public var onFlush: ((Rect) -> Void)?
+    /// Called after UPDATE_CURSOR or MOVE_CURSOR.
+    public var onCursorChange: (() -> Void)?
 
     public init(memory: GuestMemory, displayWidth: UInt32, displayHeight: UInt32, limits: Limits = Limits()) {
         self.memory = memory
@@ -213,6 +215,7 @@ public final class VirtioGPU2D {
             default:
                 return response(.errUnspecified, to: header)
             }
+            onCursorChange?()
             return response(.okNoData, to: header)
         } catch {
             return response(.errInvalidParameter, to: header)
@@ -393,6 +396,14 @@ public final class VirtioGPU2D {
         }
         return Frame(width: Int(rect.width), height: Int(rect.height), bytesPerRow: rowBytes,
                      format: resource.format, bytes: bytes)
+    }
+
+    /// A copy of the cursor image (the whole cursor resource), or nil when
+    /// the guest has set none. Position and hot spot are in `cursor`.
+    public func cursorImage() -> Frame? {
+        guard cursor.resourceID != 0, let resource = resources[cursor.resourceID] else { return nil }
+        return Frame(width: Int(resource.width), height: Int(resource.height), bytesPerRow: resource.stride,
+                     format: resource.format, bytes: resource.pixels)
     }
 
     private func response(_ type: Response, to header: GPUHeader?) -> [UInt8] {

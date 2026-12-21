@@ -18,6 +18,7 @@ struct MainWindow: View {
                 DashboardView()
             }
         }
+        .navigationSubtitle(app.experimentalNotice ?? "")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { app.showingCreateSheet = true } label: { Label("New VM", systemImage: "plus") }

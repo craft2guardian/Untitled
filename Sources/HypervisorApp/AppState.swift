@@ -17,11 +17,33 @@ final class AppState {
     var showingCreateSheet = false
     var errorMessage: String?
     var startupError: String?
+    /// Shown in the window so an experimental launch is never mistaken for a normal one.
+    let experimentalNotice: String?
 
     init() {
         let root = (try? VMRegistry.defaultRootURL()) ?? FileManager.default.temporaryDirectory
-        manager = VMManager(registry: VMRegistry(rootURL: root), factory: StandardBackendFactory())
+        let factory = Self.makeFactory()
+        manager = VMManager(registry: VMRegistry(rootURL: root), factory: factory)
+        if let names = factory.experimentalVMNames, !factory.experimentalDevices.isEmpty {
+            let devices = factory.experimentalDevices.map(\.rawValue).sorted().joined(separator: ", ")
+            experimentalNotice = "Experimental \(devices) for “\(names.sorted().joined(separator: ", "))”"
+        } else {
+            experimentalNotice = nil
+        }
         do { try manager.reload() } catch { startupError = error.localizedDescription }
+    }
+
+    /// Experimental devices for this launch only, never saved:
+    ///   open HYPERVISOR.app --args -experimentalDevices gpu -experimentalVM "GPU Test"
+    /// Both are needed: devices go only to the named VM.
+    static func makeFactory() -> StandardBackendFactory {
+        let defaults = UserDefaults.standard
+        guard let list = defaults.string(forKey: "experimentalDevices"),
+              let vm = defaults.string(forKey: "experimentalVM"), !vm.isEmpty,
+              let devices = try? ExperimentalVirtioDevice.parseList(list), !devices.isEmpty else {
+            return StandardBackendFactory()
+        }
+        return StandardBackendFactory(experimentalDevices: devices, experimentalVMNames: [vm])
     }
 
     var hasActiveVMs: Bool { manager.sessions.values.contains { $0.state.isActive } }

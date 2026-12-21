@@ -244,7 +244,7 @@ public final class VMManager {
             session.update(bundle: bundle)
         } else {
             if case let .failure(error) = factory.availability(of: config.backend) { throw error }
-            session = VMSession(bundle: bundle, backend: try factory.makeBackend(kind: config.backend))
+            session = VMSession(bundle: bundle, backend: try factory.makeBackend(for: config))
             sessions[bundle.id] = session
         }
         let report = VMConfigurationValidator.validate(config, limits: session.backend.limits)

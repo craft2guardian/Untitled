@@ -6,12 +6,22 @@ import HypervisorCore
 /// and reports itself unavailable rather than pretending.
 @MainActor
 public struct StandardBackendFactory: VMBackendFactory {
-    /// Experimental custom VirtIO devices added to every VZ machine this
-    /// factory makes. Not persisted; hvctl enables them per run.
+    /// Experimental custom VirtIO devices added to VZ machines this factory
+    /// makes. Never persisted: hvctl and the app enable them per run.
     public var experimentalDevices: Set<ExperimentalVirtioDevice>
+    /// When set, only VMs with one of these names get the experimental
+    /// devices, so a real VM cannot pick them up by accident.
+    public var experimentalVMNames: Set<String>?
 
-    public init(experimentalDevices: Set<ExperimentalVirtioDevice> = []) {
+    public init(experimentalDevices: Set<ExperimentalVirtioDevice> = [], experimentalVMNames: Set<String>? = nil) {
         self.experimentalDevices = experimentalDevices
+        self.experimentalVMNames = experimentalVMNames
+    }
+
+    /// The experimental devices for one VM.
+    public func experimentalDevices(for configuration: VMConfiguration) -> Set<ExperimentalVirtioDevice> {
+        if let names = experimentalVMNames, !names.contains(configuration.name) { return [] }
+        return experimentalDevices
     }
 
     public func availability(of kind: BackendKind) -> Result<Void, VMError> {
@@ -36,10 +46,11 @@ public struct StandardBackendFactory: VMBackendFactory {
         return .currentHost
     }
 
-    public func makeBackend(kind: BackendKind) throws -> VMBackend {
+    public func makeBackend(for configuration: VMConfiguration) throws -> VMBackend {
+        let kind = configuration.backend
         if case let .failure(error) = availability(of: kind) { throw error }
         #if canImport(Virtualization)
-        return VZBackend(experimentalDevices: experimentalDevices)
+        return VZBackend(experimentalDevices: experimentalDevices(for: configuration))
         #else
         throw VMError.backendUnavailable(kind, reason: "Unsupported platform.")
         #endif

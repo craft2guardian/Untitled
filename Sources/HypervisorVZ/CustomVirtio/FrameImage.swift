@@ -5,21 +5,32 @@ import HypervisorCore
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Turns a virtio-gpu scanout frame into a CGImage or PNG. Alpha is ignored:
-/// a scanout's alpha channel carries no meaning for the display.
+/// Turns a virtio-gpu frame into a CGImage or PNG.
 public enum FrameImage {
-    public static func cgImage(_ frame: VirtioGPU2D.Frame) -> CGImage? {
+    /// - Parameter useAlpha: honour the alpha channel of formats that have one
+    ///   (cursor images, treated as premultiplied as KMS does). Scanouts pass
+    ///   false: their alpha carries no meaning for the display.
+    public static func cgImage(_ frame: VirtioGPU2D.Frame, useAlpha: Bool = false) -> CGImage? {
         // Formats are named by byte order in memory.
+        let alphaFirst: CGImageAlphaInfo, alphaLast: CGImageAlphaInfo
+        switch frame.format {
+        case .b8g8r8a8, .a8r8g8b8, .r8g8b8a8, .a8b8g8r8:
+            alphaFirst = useAlpha ? .premultipliedFirst : .noneSkipFirst
+            alphaLast = useAlpha ? .premultipliedLast : .noneSkipLast
+        default:
+            alphaFirst = .noneSkipFirst
+            alphaLast = .noneSkipLast
+        }
         let info: CGBitmapInfo
         switch frame.format {
         case .b8g8r8a8, .b8g8r8x8:
-            info = [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)]
+            info = [.byteOrder32Little, CGBitmapInfo(rawValue: alphaFirst.rawValue)]
         case .a8r8g8b8, .x8r8g8b8:
-            info = [.byteOrder32Big, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)]
+            info = [.byteOrder32Big, CGBitmapInfo(rawValue: alphaFirst.rawValue)]
         case .r8g8b8a8, .r8g8b8x8:
-            info = [.byteOrder32Big, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)]
+            info = [.byteOrder32Big, CGBitmapInfo(rawValue: alphaLast.rawValue)]
         case .a8b8g8r8, .x8b8g8r8:
-            info = [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)]
+            info = [.byteOrder32Little, CGBitmapInfo(rawValue: alphaLast.rawValue)]
         }
         guard let provider = CGDataProvider(data: Data(frame.bytes) as CFData) else { return nil }
         return CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8, bitsPerPixel: 32,

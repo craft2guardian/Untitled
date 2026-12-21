@@ -53,7 +53,8 @@ final class FakeFactory: VMBackendFactory {
     func limits(for kind: BackendKind) -> HostLimits {
         HostLimits(hostCPUCount: 10, hostPhysicalMemoryBytes: 16 * ByteSize.gib)
     }
-    func makeBackend(kind: BackendKind) throws -> VMBackend {
+    func makeBackend(for configuration: VMConfiguration) throws -> VMBackend {
+        let kind = configuration.backend
         if case let .failure(e) = availability(of: kind) { throw e }
         let b = FakeBackend(); created.append(b); return b
     }

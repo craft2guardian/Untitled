@@ -150,5 +150,7 @@ public protocol VMBackendFactory {
     func availability(of kind: BackendKind) -> Result<Void, VMError>
     /// Validation limits for a backend, without instantiating it.
     func limits(for kind: BackendKind) -> HostLimits
-    func makeBackend(kind: BackendKind) throws -> VMBackend
+    /// A backend for `configuration.backend`. The configuration lets a
+    /// factory vary devices per VM (for example experimental ones).
+    func makeBackend(for configuration: VMConfiguration) throws -> VMBackend
 }

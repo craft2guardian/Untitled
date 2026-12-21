@@ -85,7 +85,8 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
             // Observed on macOS 27: KVO is not delivered on the main thread, so
             // hop before touching main-actor state or reading VM properties
             // (which must be read on the VM's queue, the main queue).
-            Self.onMain { self?.syncMachineState() }
+            guard let backend = self else { return }
+            Self.onMain { backend.syncMachineState() }
         }
         machine = vm
         self.configuration = configuration

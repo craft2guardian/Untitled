@@ -97,6 +97,24 @@ public enum BootImageInspector {
         }
     }
 
+    /// Location of the compressed kernel inside an EFI zboot image: payload
+    /// offset and size are little-endian u32 at bytes 8 and 12 of the header.
+    public static func zbootPayload(url: URL) throws -> (offset: UInt64, size: UInt64, compression: String) {
+        guard let handle = FileHandle(forReadingAtPath: url.path) else { throw VMError.notFound(path: url.path) }
+        defer { try? handle.close() }
+        let reader = FileReader(handle: handle)
+        guard case let .efiZBootKernel(compression) = try inspect(reader: reader) else {
+            throw VMError.imageInspection("\(url.lastPathComponent) is not an EFI zboot kernel.")
+        }
+        let head = try reader.read(offset: 0, count: 16)
+        let offset = UInt64(head.uint32LE(at: 8)), size = UInt64(head.uint32LE(at: 12))
+        let fileSize = try handle.seekToEnd()
+        guard size > 0, offset + size <= fileSize else {
+            throw VMError.imageInspection("zboot header points outside the file.")
+        }
+        return (offset, size, compression)
+    }
+
     // MARK: - Detection
 
     static func inspect(reader: some ByteReader) throws -> BootImageKind {

@@ -111,6 +111,25 @@ final class BootImageInspectorTests: XCTestCase {
         XCTAssertEqual(try inspect(Data([0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0, 0])), .xz)
     }
 
+    func testZBootPayloadLocation() throws {
+        var file = Data(count: 1024)
+        file.replaceSubrange(0..<2, with: Array("MZ".utf8))
+        file.replaceSubrange(4..<8, with: Array("zimg".utf8))
+        file.replaceSubrange(8..<16, with: [0x00, 0x02, 0, 0, 0x2C, 0x01, 0, 0]) // offset 512, size 300
+        file.replaceSubrange(24..<28, with: Array("gzip".utf8))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("zboot-\(UUID().uuidString)")
+        try file.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let payload = try BootImageInspector.zbootPayload(url: url)
+        XCTAssertEqual(payload.offset, 512)
+        XCTAssertEqual(payload.size, 300)
+        XCTAssertEqual(payload.compression, "gzip")
+
+        file.replaceSubrange(12..<16, with: [0xFF, 0xFF, 0, 0]) // runs past end of file
+        try file.write(to: url)
+        XCTAssertThrowsError(try BootImageInspector.zbootPayload(url: url))
+    }
+
     func testRawGPTDisk() throws {
         var disk = Data(count: 64 * 1024)
         disk.replaceSubrange(512..<520, with: Array("EFI PART".utf8))

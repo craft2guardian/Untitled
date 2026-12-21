@@ -15,7 +15,7 @@ jobs:
           sw_vers; uname -m; xcodebuild -version; swift --version
           ls /Applications | grep -i xcode || true
       - name: Build
-        run: swift build --arch arm64
+        run: swift build --arch arm64 -Xswiftc -warnings-as-errors
       - name: Test
         run: swift test --arch arm64
       - name: Bundle and sign

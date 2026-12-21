@@ -20,6 +20,7 @@ usage: hvctl <command> [options]
   create <name> [--cpus N] [--memory-gib N] [--disk-gib N] [--iso PATH]
                                Create a VM (defaults: Fedora KDE profile)
   inspect <path>               Identify an ISO, raw disk or kernel image
+  extract-kernel <in> <out>    Turn a gzip or EFI-zboot vmlinuz into a bootable ARM64 Image
   run <name>                   Boot a VM headless; serial console on this terminal
   detach-media <name>          Stop attaching installation media (after install)
   boot-kernel --kernel PATH [--initrd PATH] [--cmdline STR] [--cpus N]
@@ -148,6 +149,53 @@ func cmdInspect(_ args: Arguments) throws {
     let a = BootImageInspector.assessInstallMedia(url: url)
     a.messages.forEach { print($0) }
     print("Usable as installation media: \(a.usable ? "yes" : "no")")
+}
+
+/// Produce an uncompressed ARM64 `Image` for direct kernel boot.
+func cmdExtractKernel(_ args: Arguments) throws {
+    guard args.positional.count == 2 else { throw CLIError("extract-kernel needs <in> <out>") }
+    let input = URL(fileURLWithPath: args.positional[0]), output = URL(fileURLWithPath: args.positional[1])
+    guard !FileManager.default.fileExists(atPath: output.path) else { throw CLIError("\(output.path) exists; refusing to overwrite") }
+
+    let compressed: Data
+    switch try BootImageInspector.inspect(url: input) {
+    case .arm64KernelImage:
+        throw CLIError("\(input.lastPathComponent) is already an uncompressed ARM64 Image; use it directly")
+    case .gzip:
+        compressed = try Data(contentsOf: input)
+    case let .efiZBootKernel(compression):
+        guard compression == "gzip" else {
+            throw CLIError("zboot payload is \(compression)-compressed; only gzip is handled. Boot this kernel via EFI instead.")
+        }
+        let payload = try BootImageInspector.zbootPayload(url: input)
+        let handle = try FileHandle(forReadingFrom: input)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: payload.offset)
+        compressed = try handle.read(upToCount: Int(payload.size)) ?? Data()
+    default:
+        throw CLIError("\(input.lastPathComponent) is not a compressed Linux kernel")
+    }
+
+    // gzip ships with macOS and Linux; no decompression dependency needed.
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = ["gzip", "-dc"]
+    let stdin = Pipe(), stdout = Pipe()
+    process.standardInput = stdin
+    process.standardOutput = stdout
+    try process.run()
+    let writer = Thread { stdin.fileHandleForWriting.write(compressed); try? stdin.fileHandleForWriting.close() }
+    writer.start()
+    let image = stdout.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    // gzip exits 2 for "trailing garbage ignored", which zboot padding can trigger.
+    guard process.terminationStatus == 0 || process.terminationStatus == 2, !image.isEmpty else {
+        throw CLIError("gzip failed with status \(process.terminationStatus)")
+    }
+    try image.write(to: output, options: .withoutOverwriting)
+    let kind = try BootImageInspector.inspect(url: output)
+    guard kind == .arm64KernelImage else { throw CLIError("decompressed data is \(kind), not an ARM64 Image") }
+    print("Wrote \(output.path) (\(ByteSize.format(UInt64(image.count)))) — ARM64 Image")
 }
 
 @MainActor
@@ -282,6 +330,7 @@ Task { @MainActor in
         case "list": try cmdList()
         case "create": try cmdCreate(args)
         case "inspect": try cmdInspect(args)
+        case "extract-kernel": try cmdExtractKernel(args)
         case "detach-media": try cmdDetach(args)
         case "run": status = try await cmdRun(args)
         case "boot-kernel": status = try await cmdBootKernel(args)

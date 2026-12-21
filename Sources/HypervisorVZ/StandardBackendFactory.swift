@@ -14,7 +14,7 @@ public struct StandardBackendFactory: VMBackendFactory {
             #if canImport(Virtualization)
             return VZBackend.isSupported
                 ? .success(())
-                : .failure(.backendUnavailable(.virtualization, reason: "VZVirtualMachine.isSupported is false. The binary needs the com.apple.security.virtualization entitlement and must run natively on Apple silicon."))
+                : .failure(.backendUnavailable(.virtualization, reason: "VZVirtualMachine.isSupported is false. Causes: the binary lacks the com.apple.security.virtualization entitlement (sign with scripts/build.sh), it runs under Rosetta, or macOS itself runs in a VM without nested virtualisation."))
             #else
             return .failure(.backendUnavailable(.virtualization, reason: "Virtualization.framework is only available on macOS."))
             #endif

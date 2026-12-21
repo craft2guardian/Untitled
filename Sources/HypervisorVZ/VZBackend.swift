@@ -73,7 +73,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
     public func prepare(configuration: VMConfiguration, bundle: VMBundleContext) throws {
         guard !state.isActive else { throw VMError.invalidTransition(operation: .start, state: state) }
         guard Self.isSupported else {
-            throw VMError.backendUnavailable(.virtualization, reason: "This Mac or process does not support virtualisation (check the com.apple.security.virtualization entitlement and that the app is not running under Rosetta).")
+            throw VMError.backendUnavailable(.virtualization, reason: "VZVirtualMachine.isSupported is false. Causes: the binary lacks the com.apple.security.virtualization entitlement (sign with scripts/build.sh), it runs under Rosetta, or macOS itself runs in a VM without nested virtualisation.")
         }
         let output = try VZMachineBuilder.build(configuration, bundle: bundle)
         saveRestoreSupported = (try? output.configuration.validateSaveRestoreSupport()) != nil
@@ -278,7 +278,7 @@ extension VZBackend: VZVirtualMachineDelegate {
                                            networkDevice: VZNetworkDevice,
                                            attachmentWasDisconnectedWithError error: Error) {
         let message = error.localizedDescription
-        MainActor.assumeIsolated { continuation.yield(.networkDisconnected(message)) }
+        MainActor.assumeIsolated { _ = continuation.yield(.networkDisconnected(message)) }
     }
 }
 #endif

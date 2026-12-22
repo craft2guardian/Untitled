@@ -59,7 +59,7 @@ status() { # one line: what the guest side looks like now
 }
 
 soak() { # seconds, KEY=VALUE...: open, load and close apps over and over
-    local end n=0 pids a fps sig T0=$SECONDS
+    local end n=0 pids a fps sig t T0=$SECONDS
     end=$((SECONDS + $1))
     shift
     status "start"
@@ -71,8 +71,10 @@ soak() { # seconds, KEY=VALUE...: open, load and close apps over and over
             pids="$pids $!"
         done
         sleep 8
+        flush_start; t=$SECONDS
         fps=$(env "$@" timeout 40 glmark2-es2-wayland --swap-mode immediate -b texture:duration=5 -b desktop:duration=5 2>&1 |
             grep -oE 'FPS: [0-9]+' | tr '\n' ' ')
+        fps="$fps, $(($(flush_stop) / (SECONDS - t + (SECONDS == t)))) flushes/s, locker $(pgrep -c kscreenlocker)"
         # Every third round the apps die without cleaning up (SIGKILL)
         sig=TERM; [ $((n % 3)) = 0 ] && sig=KILL
         kill -$sig $pids 2>/dev/null
@@ -93,6 +95,11 @@ session() { # label, KEY=VALUE...
     printf '%s\n' "$@" >~/.config/environment.d/90-gpu-test.conf
     { echo "[Service]"; printf 'Environment="%s"\n' "$@" "QT_LOGGING_RULES=kwin_*.debug=true"
     } >~/.config/systemd/user/$UNIT.d/90-gpu-test.conf
+    # Nobody moves the mouse here: without this, Plasma locks the screen and
+    # turns it off after some minutes, and nothing is composited (run 37).
+    printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' >~/.config/kscreenlockerrc
+    printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n' \
+        >~/.config/powerdevilrc
     since=$(date '+%Y-%m-%d %H:%M:%S')
     old=$(pgrep -x kwin_wayland | head -1)
     sudo systemctl daemon-reload
@@ -144,7 +151,7 @@ session() { # label, KEY=VALUE...
     fi
     echo "-- KWin still pid $(pgrep -x kwin_wayland | tr '\n' ' ')(was $k); restarts: $(systemctl --user show -p NRestarts --value $UNIT)"
     echo "-- KWin journal, filtered:"
-    journalctl --user -b --since "$since" --no-pager -o cat _COMM=kwin_wayland |
+    journalctl --user -b --since "$since" --no-pager -o short _COMM=kwin_wayland | sed "s/^[^:]* \([0-9:]*\) .*kwin_wayland\[[0-9]*\]:/\1/" |
         grep -iE 'primary GPU|render device|import|kwin_drm|mesa|vulkan|error|fail|layer' |
         cut -c1-220 | sort | uniq -c | sort -rn | head -25
     echo "-- crashes: $(coredumpctl --no-pager --no-legend list --since "$since" 2>/dev/null | tail -8)"

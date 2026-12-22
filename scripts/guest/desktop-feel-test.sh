@@ -43,6 +43,8 @@ d = sorted((b - a) * 1000 for a, b in zip(t, t[1:])) or [0]
 q = lambda p: d[min(len(d) - 1, int(p * len(d)))]
 print(f"FEEL {label}: {len(t)/secs:.1f} frames/s, gap ms p50 {q(.5):.1f} p95 {q(.95):.1f} p99 {q(.99):.1f} max {d[-1]:.0f}, over 25 ms: {sum(x > 25 for x in d)}; KWin {kc/secs:.0f}%, guest CPU {all_/secs:.0f}% of one core")
 ' "$1" "$2" $((c1 - c0)) $((i1 - i0))
+    pgrep kscreenlocker >/dev/null && echo "FEEL   INVALID: the screen was locked during \"$1\"; unlock it and run this again"
+    return 0
 }
 
 echo "FEEL display $(gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.supportInformation | sed 's/\\n/\n/g' | grep -E 'Geometry|renderer string|Scale' | tr '\n' ' ')"

@@ -21,8 +21,10 @@ usage: hvctl <command> [options]
                                Create a VM (defaults: Fedora KDE profile)
   inspect <path>               Identify an ISO, raw disk or kernel image
   extract-kernel <in> <out>    Turn a gzip or EFI-zboot (gzip/zstd) vmlinuz into an ARM64 Image
-  run <name>                   Boot a VM headless; serial console on this terminal
+  run <name> [--timeout SECONDS]
+                               Boot a VM headless; serial console on this terminal
   detach-media <name>          Stop attaching installation media (after install)
+  gpu <name> on|off            Experimental 3D GPU for a stopped VM (GPU.md)
   boot-kernel --kernel PATH [--initrd PATH] [--cmdline STR] [--cpus N]
               [--memory-mib N] [--disk PATH] [--timeout SECONDS]
               [--probe-virtio rng,console,gpu|gpu-blob|gpu-venus|gpu-display] [--probe-capture PATH]
@@ -231,10 +233,33 @@ func cmdDetach(_ args: Arguments) throws {
 }
 
 @MainActor
+func cmdGPU(_ args: Arguments) throws {
+    guard args.positional.count == 2, ["on", "off"].contains(args.positional[1]) else {
+        throw CLIError("usage: hvctl gpu <name> on|off")
+    }
+    let manager = try makeManager()
+    var config = try findBundle(manager, args.positional[0]).configuration
+    config.devices.gpuAcceleration = args.positional[1] == "on"
+    if config.devices.gpuAcceleration {
+        if let reason = GPUHostFiles.unavailableReason { throw CLIError(reason) }
+        VMConfigurationValidator.validate(config, limits: manager.limits(for: config.backend))
+            .warnings.forEach { printErr("warning: \($0.message)") }
+    }
+    try manager.update(config)
+    print("Experimental 3D GPU \(args.positional[1]) for \(config.name).")
+    if config.devices.gpuAcceleration { print("Set up the guest once, in its terminal: \(GPUHostFiles.guestSetupCommand)") }
+}
+
+@MainActor
 func cmdRun(_ args: Arguments) async throws -> Int32 {
     guard let name = args.positional.first else { throw CLIError("run needs a name") }
     let manager = try makeManager()
-    return try await runAttached(manager: manager, id: try findBundle(manager, name).id)
+    let id = try findBundle(manager, name).id
+    let status = try await runAttached(manager: manager, id: id, timeout: try args.int("timeout").map(TimeInterval.init))
+    if manager.bundle(id: id)?.configuration.devices.gpuAcceleration == true {
+        reportProbes(manager.session(for: id)?.backend, capturePath: nil, snapshotPath: nil)
+    }
+    return status
 }
 
 @MainActor
@@ -434,6 +459,7 @@ Task { @MainActor in
         case "inspect": try cmdInspect(args)
         case "extract-kernel": try cmdExtractKernel(args)
         case "detach-media": try cmdDetach(args)
+        case "gpu": try cmdGPU(args)
         case "run": status = try await cmdRun(args)
         case "boot-kernel": status = try await cmdBootKernel(args)
         case "boot-iso": status = try await cmdBootISO(args)

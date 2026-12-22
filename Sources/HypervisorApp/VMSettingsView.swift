@@ -2,6 +2,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import HypervisorCore
+import HypervisorVZ
 
 struct VMSettingsView: View {
     @Environment(AppState.self) private var app
@@ -32,6 +33,7 @@ struct VMSettingsView: View {
                 Group {
                     ResourceEditor(config: $draft, limits: limits, diskEditable: true)
                     displaySection
+                    gpuSection
                     mediaSection
                     devicesSection
                     Section("Backend") {
@@ -98,6 +100,31 @@ struct VMSettingsView: View {
                 }
             }
             Toggle("Resize guest display with the window", isOn: $draft.display.automaticallyReconfigures)
+        }
+    }
+
+    private var gpuSection: some View {
+        Section("Experimental 3D GPU") {
+            let unavailable = GPUHostFiles.unavailableReason
+            Toggle("Run guest graphics on this Mac's GPU", isOn: $draft.devices.gpuAcceleration)
+                .disabled(unavailable != nil && !draft.devices.gpuAcceleration)
+            if let unavailable {
+                Text(unavailable).font(.caption).foregroundStyle(.secondary)
+            }
+            Text("Off by default. OpenGL ES 2.0 and OpenGL 2.1 only. It can freeze or stop the VM, and its state cannot be saved.")
+                .font(.caption).foregroundStyle(.secondary)
+            if draft.devices.gpuAcceleration {
+                LabeledContent("Set up Fedora once") {
+                    Button("Copy command") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(GPUHostFiles.guestSetupCommand, forType: .string)
+                    }
+                }
+                Text(GPUHostFiles.guestSetupCommand)
+                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                Text("Start the VM with the GPU on, run this in its terminal, then restart the VM. Until then, and whenever the GPU is off, the desktop renders in software as before.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 

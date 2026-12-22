@@ -79,21 +79,23 @@ final class VirtioGPUProbe: CustomVirtioProbe {
     private var loggedErrors = 0
     /// Bumped on device reset: replies for elements taken before it are dropped.
     private var generation = 0
+    /// Set once the machine is gone (`retire`); the device then does nothing.
+    private var retired = false
+    private let renderer: VirglRenderer?
     /// Called on the device queue when the scanout or cursor changes.
     private var changeHandler: (() -> Void)?
 
-    init(_ kind: ExperimentalVirtioDevice, display: DisplayConfiguration) {
+    init(_ kind: ExperimentalVirtioDevice, display: DisplayConfiguration) throws {
         precondition(kind.isGPU)
         let pageSize = UInt32(getpagesize())
         var blob: VirtioGPU2D.BlobOptions?
         var renderer: VirglRenderer?
-        var loadError: String?
         switch kind {
         case .gpuBlob:
             blob = .init(alignment: pageSize, contexts: true, stamp: true)
         case .gpuVenus:
             blob = .init(alignment: pageSize, contexts: true)
-            do { renderer = try VirglRenderer.load() } catch { loadError = "\(error)" }
+            renderer = try VirglRenderer.acquire()
         default:
             break
         }
@@ -102,14 +104,13 @@ final class VirtioGPUProbe: CustomVirtioProbe {
                           displayHeight: UInt32(clamping: display.heightPixels),
                           scanoutCount: kind == .gpuDisplay ? 1 : 0,
                           blob: blob, renderer: renderer)
+        self.renderer = renderer
         super.init(kind)
         if let renderer {
             renderer.queue = deviceQueue
             renderer.log = log
             let capsets = renderer.capsets.map { "id \($0.id) v\($0.maxVersion) \($0.maxSize) bytes" }
-            log.note("virglrenderer loaded from \(VirglRenderer.libraryPath); capsets: \(capsets.joined(separator: ", "))")
-        } else if let loadError {
-            log.note("virglrenderer unavailable, offering blobs only: \(loadError)")
+            log.note("virglrenderer loaded from \(VirglRenderer.loadedPath); capsets: \(capsets.joined(separator: ", "))")
         }
         gpu.onFlush = { [unowned self] _ in
             log.add("scanout flushes")
@@ -152,12 +153,27 @@ final class VirtioGPUProbe: CustomVirtioProbe {
 
     override func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
         super.customVirtioDeviceWillReset(device)
+        guard !retired else { return }
         generation += 1
         // Guest memory spans do not survive a reset; mappings are taken down.
         gpu.reset()
     }
 
+    /// Frees the renderer for the next VM, with everything the guest left in
+    /// it, and drops the memory of its blobs.
+    override func retire() {
+        deviceQueue.sync {
+            guard !retired else { return }
+            retired = true
+            generation += 1
+            changeHandler = nil
+            renderer?.release()
+            gpu.discard()
+        }
+    }
+
     override func handle(_ element: VZVirtioQueueElement, queue index: UInt16) -> Bool {
+        guard !retired else { return true }
         let length = element.readBuffersAvailableByteCount
         let request: [UInt8]
         do {

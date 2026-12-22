@@ -122,7 +122,7 @@ struct VMOverviewView: View {
             if let session {
                 Section("Backend capabilities") {
                     let caps = session.backend.capabilities
-                    LabeledContent("Graphics acceleration", value: caps.gpuAcceleration ? "Yes" : "No (software rendering in guest)")
+                    LabeledContent("Graphics acceleration", value: caps.gpuAcceleration ? "Experimental 3D GPU attached" : "No (software rendering in guest)")
                     LabeledContent("Save/restore state", value: caps.saveRestoreState ? "Available" : "Unavailable for this configuration")
                     LabeledContent("Disk snapshots", value: caps.diskSnapshots ? "Available" : "Not supported")
                     ForEach(caps.notes, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }

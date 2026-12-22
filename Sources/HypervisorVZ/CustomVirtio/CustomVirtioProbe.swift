@@ -33,9 +33,9 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
     /// fall back to software, as there are no capsets.
     case gpuBlob = "gpu-blob"
     /// Render-only virtio-gpu backed by virglrenderer with Venus: the
-    /// guest's Vulkan runs on the host GPU through MoltenVK (stage 4). Needs
-    /// the library from scripts/build-venus-deps.sh (or the path in
-    /// HYPERVISOR_VIRGL_LIBRARY); without it the device offers blobs only.
+    /// guest's Vulkan runs on the host GPU (stages 4 and 5). Needs the
+    /// libraries `GPUHostFiles` looks for; a VM with it does not start
+    /// without them. This is the device behind the per-VM GPU setting.
     case gpuVenus = "gpu-venus"
 
     /// The virtio-gpu variants; a VM has at most one.
@@ -60,6 +60,15 @@ public enum ExperimentalVirtioDevice: String, CaseIterable, Sendable {
         #else
         return false
         #endif
+    }
+
+    /// The devices for one VM: those asked for at launch, plus gpu-venus when
+    /// its configuration turns the GPU on. A VM has one GPU of ours, so one
+    /// chosen at launch wins.
+    public static func devices(atLaunch: Set<ExperimentalVirtioDevice>,
+                               for configuration: VMConfiguration) -> Set<ExperimentalVirtioDevice> {
+        guard configuration.devices.gpuAcceleration, !atLaunch.contains(where: \.isGPU) else { return atLaunch }
+        return atLaunch.union([.gpuVenus])
     }
 
     /// Parses a comma-separated list such as "rng,console".
@@ -157,11 +166,11 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
         super.init()
     }
 
-    static func make(_ kind: ExperimentalVirtioDevice, display: DisplayConfiguration) -> CustomVirtioProbe {
+    static func make(_ kind: ExperimentalVirtioDevice, display: DisplayConfiguration) throws -> CustomVirtioProbe {
         switch kind {
         case .rng: VirtioRNGProbe(kind)
         case .console: VirtioConsoleProbe(kind)
-        case .gpu, .gpuDisplay, .gpuBlob, .gpuVenus: VirtioGPUProbe(kind, display: display)
+        case .gpu, .gpuDisplay, .gpuBlob, .gpuVenus: try VirtioGPUProbe(kind, display: display)
         }
     }
 
@@ -175,6 +184,10 @@ class CustomVirtioProbe: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZ
         c.provider = VZCustomVirtioDeviceDelegateProvider(deviceQueue: deviceQueue, delegate: self)
         return c
     }
+
+    /// The virtual machine has stopped, or never started: give up everything
+    /// the device holds outside itself. Called on the main thread.
+    func retire() {}
 
     /// Subclasses set PCI class, queue count, features and device config.
     func describe(_ c: VZCustomVirtioDeviceConfiguration) {}

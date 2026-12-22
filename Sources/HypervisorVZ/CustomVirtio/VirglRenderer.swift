@@ -2,76 +2,103 @@ import Foundation
 import HypervisorCore
 import CVirglShim
 
-/// virglrenderer with Venus (Vulkan on MoltenVK) as the renderer behind our
-/// virtio-gpu (stage 4 of Documentation/GPU.md). The library is built by
-/// scripts/build-venus-deps.sh and opened at run time.
+/// virglrenderer with Venus as the renderer behind our virtio-gpu (stages 4
+/// and 5 of Documentation/GPU.md). The library is opened at run time, from
+/// where `GPUHostFiles` finds it.
 ///
-/// virglrenderer keeps process-wide state and can be initialised once, so
-/// there is at most one instance, for one device. All calls except the fence
+/// virglrenderer keeps process-wide state and is initialised once. An
+/// instance of this class is one device's turn with it: there is at most one
+/// at a time, and the next begins after `release`. All calls except the fence
 /// callback come from that device's queue.
 final class VirglRenderer: Renderer3D {
-    struct LoadError: Error, CustomStringConvertible {
+    struct LoadError: Error, LocalizedError, CustomStringConvertible {
         let description: String
-    }
-
-    /// `HYPERVISOR_VIRGL_LIBRARY`, or the build script's output under the
-    /// current directory.
-    static var libraryPath: String {
-        if let path = ProcessInfo.processInfo.environment["HYPERVISOR_VIRGL_LIBRARY"], !path.isEmpty { return path }
-        return FileManager.default.currentDirectoryPath + "/build/third_party/prefix/lib/libvirglrenderer.dylib"
+        var errorDescription: String? { description }
     }
 
     private static let lock = NSLock()
-    private static var instance: VirglRenderer?
+    /// The instance in use. Fence callbacks go to it.
+    nonisolated(unsafe) private static weak var current: VirglRenderer?
+    /// Set once virglrenderer runs in this process.
+    nonisolated(unsafe) private static var loaded: (path: String, capsets: [VirtioGPU2D.Capset])?
 
-    /// Loads and initialises virglrenderer, once per process.
-    static func load() throws -> VirglRenderer {
+    /// The library in use, or an empty string before the first `acquire`.
+    static var loadedPath: String { lock.withLock { loaded?.path ?? "" } }
+
+    /// Takes the renderer, starting it on first use.
+    static func acquire() throws -> VirglRenderer {
         try lock.withLock {
-            if instance != nil { throw LoadError(description: "virglrenderer is already in use by another device") }
-            let path = libraryPath
-            var message = [CChar](repeating: 0, count: 512)
-            guard hv_virgl_open(path, &message, message.count) == 0 else {
-                throw LoadError(description: "cannot load \(path): \(String(cString: message))")
+            guard current == nil else {
+                throw LoadError(description: "Another running virtual machine is using the experimental 3D GPU, and only one can. Stop it, or turn the GPU off for this one.")
             }
-            let renderer = VirglRenderer()
-            // The renderer lives as long as the process: virglrenderer keeps the cookie.
-            let cookie = Unmanaged.passRetained(renderer).toOpaque()
-            let result = hv_virgl_init(cookie) { cookie, context, ring, fenceID in
-                guard let cookie else { return }
-                Unmanaged<VirglRenderer>.fromOpaque(cookie).takeUnretainedValue()
-                    .fenceSignaled(context: context, ring: ring, fenceID: fenceID)
-            }
-            guard result == 0 else {
-                Unmanaged<VirglRenderer>.fromOpaque(cookie).release()
-                throw LoadError(description: "virgl_renderer_init failed: \(result)")
-            }
-            var maxVersion: UInt32 = 0, maxSize: UInt32 = 0
-            hv_virgl_get_cap_set(VirtioGPU2D.Capset.venusID, &maxVersion, &maxSize)
-            guard maxSize > 0 else { throw LoadError(description: "virglrenderer offers no Venus capset") }
-            renderer.capsets = [VirtioGPU2D.Capset(id: VirtioGPU2D.Capset.venusID, maxVersion: maxVersion, maxSize: maxSize)]
-            instance = renderer
+            if loaded == nil { loaded = try start() }
+            let renderer = VirglRenderer(capsets: loaded!.capsets)
+            current = renderer
             return renderer
         }
     }
 
-    private(set) var capsets: [VirtioGPU2D.Capset] = []
+    private static func start() throws -> (String, [VirtioGPU2D.Capset]) {
+        let files = try GPUHostFiles.locate().get()
+        files.setEnvironment()
+        let path = files.library.path
+        var message = [CChar](repeating: 0, count: 1024)
+        guard hv_virgl_open(path, &message, message.count) == 0 else {
+            throw LoadError(description: "Cannot load the 3D GPU library: \(String(cString: message))")
+        }
+        // virglrenderer wants a cookie; the callback finds its target in `current`.
+        let result = hv_virgl_init(UnsafeMutableRawPointer(bitPattern: 1)) { _, context, ring, fenceID in
+            VirglRenderer.lock.withLock { VirglRenderer.current }?
+                .fenceSignaled(context: context, ring: ring, fenceID: fenceID)
+        }
+        guard result == 0 else { throw LoadError(description: "The 3D GPU library did not start (virgl_renderer_init: \(result)).") }
+        var maxVersion: UInt32 = 0, maxSize: UInt32 = 0
+        hv_virgl_get_cap_set(VirtioGPU2D.Capset.venusID, &maxVersion, &maxSize)
+        guard maxSize > 0 else { throw LoadError(description: "The 3D GPU library offers no Venus capset.") }
+        return (path, [VirtioGPU2D.Capset(id: VirtioGPU2D.Capset.venusID, maxVersion: maxVersion, maxSize: maxSize)])
+    }
+
+    let capsets: [VirtioGPU2D.Capset]
     var onContextFence: ((UInt32, UInt32, UInt64) -> Void)?
     /// The device queue; fence callbacks are moved there.
     var queue: DispatchQueue?
     var log: CustomVirtioProbeLog?
 
+    /// What the guest has in virglrenderer now, for `release`.
+    private var liveContexts: Set<UInt32> = []
+    private var liveResources: Set<UInt32> = []
+    private var released = false
+
     /// Guest blobs: the iovec arrays virglrenderer keeps pointers into, and
     /// the guest memory they describe, until the resource is released.
     private var guestBacking: [UInt32: (iovecs: UnsafeMutablePointer<iovec>, spans: [GuestMemorySpan])] = [:]
 
-    private init() {}
+    private init(capsets: [VirtioGPU2D.Capset]) { self.capsets = capsets }
+
+    deinit { release() }
+
+    /// Takes everything the guest left out of virglrenderer, and lets another
+    /// device acquire it. Call on the device queue once the machine is gone;
+    /// every call after it does nothing.
+    func release() {
+        guard !released else { return }
+        // Not under the lock: destroying a context waits for its threads, and
+        // those may be in the fence callback, which takes it.
+        log?.note("releasing the renderer: \(liveContexts.count) contexts and \(liveResources.count) blobs left by the guest")
+        for id in liveResources.sorted() { unref(resource: id) }
+        for id in liveContexts.sorted() { destroyContext(id: id) }
+        released = true
+        onContextFence = nil
+        Self.lock.withLock { if Self.current === self { Self.current = nil } }
+    }
 
     private func fenceSignaled(context: UInt32, ring: UInt32, fenceID: UInt64) {
         // Called on virglrenderer's threads (and, for ring 0, from inside
         // createFence); the model runs on the device queue.
-        queue?.async { [self] in
-            log?.add("fences signaled")
-            onContextFence?(context, ring, fenceID)
+        queue?.async { [weak self] in
+            guard let self, !self.released else { return }
+            self.log?.add("fences signaled")
+            self.onContextFence?(context, ring, fenceID)
         }
     }
 
@@ -83,25 +110,35 @@ final class VirglRenderer: Renderer3D {
     }
 
     func createContext(id: UInt32, capsetID: UInt32, name: [UInt8]) -> Bool {
+        guard !released else { return false }
         let result = name.withUnsafeBufferPointer { buffer in
             buffer.withMemoryRebound(to: CChar.self) {
                 hv_virgl_context_create(id, capsetID, UInt32(name.count), $0.baseAddress)
             }
         }
         if result != 0 { log?.note("virgl context \(id) (capset \(capsetID)) failed: \(result)") }
-        else { log?.add("renderer contexts created") }
+        else {
+            liveContexts.insert(id)
+            log?.add("renderer contexts created")
+        }
         return result == 0
     }
 
     func destroyContext(id: UInt32) {
+        guard !released, liveContexts.remove(id) != nil else { return }
         hv_virgl_context_destroy(id)
         log?.add("renderer contexts destroyed")
     }
 
-    func attach(resource: UInt32, toContext context: UInt32) { hv_virgl_attach(context, resource) }
-    func detach(resource: UInt32, fromContext context: UInt32) { hv_virgl_detach(context, resource) }
+    func attach(resource: UInt32, toContext context: UInt32) {
+        if !released { hv_virgl_attach(context, resource) }
+    }
+    func detach(resource: UInt32, fromContext context: UInt32) {
+        if !released { hv_virgl_detach(context, resource) }
+    }
 
     func submit(context: UInt32, commands: [UInt8]) -> Bool {
+        guard !released else { return false }
         var copy = commands
         let result = copy.withUnsafeMutableBytes { hv_virgl_submit($0.baseAddress, context, Int32(commands.count / 4)) }
         log?.add("submitted bytes", commands.count)
@@ -111,11 +148,12 @@ final class VirglRenderer: Renderer3D {
 
     func createFence(context: UInt32, ring: UInt32, fenceID: UInt64) -> Bool {
         // VIRGL_RENDERER_FENCE_FLAG_MERGEABLE: Venus merges fences anyway.
-        hv_virgl_context_fence(context, 1, ring, fenceID) == 0
+        !released && hv_virgl_context_fence(context, 1, ring, fenceID) == 0
     }
 
     func createBlob(resource: UInt32, context: UInt32, memoryType: UInt32, flags: UInt32,
                     blobID: UInt64, size: UInt64, backing: [GuestMemorySpan]) -> Bool {
+        guard !released else { return false }
         var iovecs: UnsafeMutablePointer<iovec>?
         if !backing.isEmpty {
             let array = UnsafeMutablePointer<iovec>.allocate(capacity: backing.count)
@@ -132,12 +170,14 @@ final class VirglRenderer: Renderer3D {
             return false
         }
         if let iovecs { guestBacking[resource] = (iovecs, backing) }
+        liveResources.insert(resource)
         log?.add("renderer blobs created")
         log?.add("renderer blob bytes", Int(clamping: size))
         return true
     }
 
     func mapping(of resource: UInt32, size: UInt64) -> (memory: HostMemory, cache: UInt32)? {
+        guard !released else { return nil }
         var pointer: UInt64 = 0
         let result = hv_virgl_map_pointer(resource, &pointer)
         guard result == 0, let base = UnsafeMutableRawPointer(bitPattern: UInt(pointer)), size <= UInt64(Int.max) else {
@@ -157,6 +197,7 @@ final class VirglRenderer: Renderer3D {
     }
 
     func unref(resource: UInt32) {
+        guard !released, liveResources.remove(resource) != nil else { return }
         hv_virgl_unref(resource)
         if let backing = guestBacking.removeValue(forKey: resource) { backing.iovecs.deallocate() }
     }

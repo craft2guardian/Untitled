@@ -238,6 +238,24 @@ public final class VirtioGPU2D {
         cursor = CursorState()
     }
 
+    /// The virtual machine is gone: forget everything without calling the
+    /// renderer or the host-visible region again. Whoever owns the renderer
+    /// releases what it still holds.
+    public func discard() {
+        hostVisible = nil
+        regionOps.removeAll()
+        releasingResources.removeAll()
+        blobs.removeAll()
+        contexts.removeAll()
+        rendererContexts.removeAll()
+        rendererContextOwners.removeAll()
+        pendingFences.removeAll()
+        resources.removeAll()
+        resourceBytes = 0
+        scanout = nil
+        cursor = CursorState()
+    }
+
     // MARK: Requests
 
     /// Handles one control-queue request that is answered at once, and

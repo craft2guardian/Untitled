@@ -332,6 +332,30 @@ final class VirtioGPURendererTests: XCTestCase {
         XCTAssertEqual(gpu.rendererContextCount, 0)
     }
 
+    /// When the machine is gone, the renderer's owner cleans up: the model
+    /// must not call the renderer or the region again, even if an unmap that
+    /// was under way finishes later.
+    func testDiscardLeavesTheRendererAndRegionAlone() {
+        XCTAssertEqual(createContext(1), .okNoData)
+        XCTAssertEqual(createHostBlob(1, size: page), .okNoData)
+        XCTAssertEqual(createHostBlob(2, size: page), .okNoData)
+        XCTAssertEqual(map(1, offset: 0), .okMapInfo)
+        XCTAssertEqual(map(2, offset: page), .okMapInfo)
+        region.completeAtOnce = false
+        XCTAssertNil(unref(1))
+        XCTAssertNil(unref(2), "waits behind the first unmap")
+        renderer.log = []
+        let calls = region.log.count
+        gpu.discard()
+        XCTAssertTrue(renderer.log.isEmpty)
+        XCTAssertEqual(region.log.count, calls)
+        XCTAssertEqual(gpu.resourceCount, 0)
+        XCTAssertEqual(gpu.rendererContextCount, 0)
+        region.completeNext()
+        XCTAssertEqual(region.log.count, calls, "the second unmap was dropped")
+        XCTAssertFalse(renderer.log.contains("unref 2"))
+    }
+
     func testGuestBlobAndAttachGoToTheRenderer() {
         XCTAssertEqual(createContext(1), .okNoData)
         XCTAssertEqual(send(request(.resourceCreateBlob, context: 1) { w in

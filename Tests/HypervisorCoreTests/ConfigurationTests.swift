@@ -36,6 +36,33 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(back.network, c.network)
     }
 
+    /// config.json files written before the GPU setting existed must load, with it off.
+    func testGPUIsOffByDefaultAndInOldFiles() throws {
+        let c = VMConfiguration.fedoraKDE()
+        XCTAssertFalse(c.devices.gpuAcceleration)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: VMRegistry.encoder.encode(c)) as? [String: Any])
+        var devices = try XCTUnwrap(object["devices"] as? [String: Any])
+        XCTAssertNotNil(devices.removeValue(forKey: "gpuAcceleration"))
+        object["devices"] = devices
+        let old = try VMRegistry.decoder.decode(VMConfiguration.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(old.devices, c.devices)
+    }
+
+    func testGPUSettingPersistsAndWarns() throws {
+        var c = VMConfiguration.fedoraKDE()
+        c.devices.gpuAcceleration = true
+        let back = try VMRegistry.decoder.decode(VMConfiguration.self, from: VMRegistry.encoder.encode(c))
+        XCTAssertTrue(back.devices.gpuAcceleration)
+        let r = VMConfigurationValidator.validate(c, limits: m5)
+        XCTAssertTrue(r.isValid)
+        XCTAssertEqual(r.warnings.map(\.field), [.display])
+    }
+
+    func testLibraryFolderOverride() throws {
+        XCTAssertEqual(try VMRegistry.defaultRootURL(environment: ["HYPERVISOR_LIBRARY": "/tmp/vms"]).path, "/tmp/vms")
+        XCTAssertTrue(try VMRegistry.defaultRootURL(environment: [:]).path.hasSuffix("HYPERVISOR/VMs"))
+    }
+
     func testCPUValidation() {
         var c = VMConfiguration.fedoraKDE()
         c.cpuCount = 0

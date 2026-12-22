@@ -26,8 +26,14 @@ public final class VMRegistry: @unchecked Sendable {
         self.fileManager = fileManager
     }
 
-    /// `~/Library/Application Support/HYPERVISOR/VMs` on macOS.
-    public static func defaultRootURL(fileManager: FileManager = .default) throws -> URL {
+    /// `~/Library/Application Support/HYPERVISOR/VMs` on macOS, or the folder
+    /// in `HYPERVISOR_LIBRARY`: a separate library, so tests with throwaway
+    /// VMs never touch the user's own.
+    public static func defaultRootURL(fileManager: FileManager = .default,
+                                      environment: [String: String] = ProcessInfo.processInfo.environment) throws -> URL {
+        if let path = environment["HYPERVISOR_LIBRARY"], !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
         let base = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                        appropriateFor: nil, create: true)
         return base.appendingPathComponent("HYPERVISOR", isDirectory: true)

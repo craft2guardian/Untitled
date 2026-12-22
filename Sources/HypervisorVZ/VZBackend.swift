@@ -29,13 +29,18 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
     private let displayViews = NSHashTable<VZVirtualMachineView>.weakObjects()
     /// Our virtio-gpu's frame views (GPUFrameView, macOS 27), one per display view.
     private let gpuOverlays = NSHashTable<NSView>.weakObjects()
-    private let experimentalDevices: Set<ExperimentalVirtioDevice>
+    /// Devices enabled for this run, whatever the VM's configuration says.
+    private let launchDevices: Set<ExperimentalVirtioDevice>
+    /// What the prepared machine has.
+    private var experimentalDevices: Set<ExperimentalVirtioDevice> = []
+    /// The machine has left the stopped state since it was prepared.
+    private var machineRan = false
     private var probes: [AnyObject] = []
     /// What each experimental custom device saw (empty unless enabled).
     public private(set) var probeLogs: [CustomVirtioProbeLog] = []
 
     public init(experimentalDevices: Set<ExperimentalVirtioDevice> = []) {
-        self.experimentalDevices = experimentalDevices
+        launchDevices = experimentalDevices
         (events, continuation) = AsyncStream.makeStream(of: VMEvent.self, bufferingPolicy: .unbounded)
         super.init()
     }
@@ -66,13 +71,24 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
             gracefulStop: true,
             saveRestoreState: saveRestoreSupported,
             diskSnapshots: false,
-            gpuAcceleration: false,
+            gpuAcceleration: experimentalDevices.contains(.gpuVenus),
             clipboardSharing: true,
             audioOutput: true,
             notes: [
-                "Graphics: 2D VirtIO GPU. The SDK exposes no 3D acceleration for Linux guests, so KDE Plasma renders with Mesa llvmpipe on the guest CPUs.",
+                graphicsNote,
                 "Snapshots: whole-machine save/restore of a paused VM only; disk contents are not versioned.",
             ])
+    }
+
+    private var graphicsNote: String {
+        guard experimentalDevices.contains(.gpuVenus) else {
+            return "Graphics: 2D VirtIO GPU. The SDK exposes no 3D acceleration for Linux guests, so KDE Plasma renders with Mesa llvmpipe on the guest CPUs."
+        }
+        let used = probeLogs.first { $0.device == .gpuVenus }?.count("renderer contexts created") ?? 0
+        return "Graphics: 2D VirtIO GPU for the display, plus our experimental 3D GPU. "
+            + (used == 0
+               ? "The guest has not used the 3D GPU in this run. It needs a one-time setup in the guest."
+               : "Guest programs have opened the 3D GPU \(used) time\(used == 1 ? "" : "s") in this run.")
     }
 
     // MARK: Preparation
@@ -82,8 +98,15 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         guard Self.isSupported else {
             throw VMError.backendUnavailable(.virtualization, reason: "VZVirtualMachine.isSupported is false. Causes: the binary lacks the com.apple.security.virtualization entitlement (sign with scripts/build.sh), it runs under Rosetta, or macOS itself runs in a VM without nested virtualisation.")
         }
-        let output = try VZMachineBuilder.build(configuration, bundle: bundle, experimental: experimentalDevices)
-        saveRestoreSupported = (try? output.configuration.validateSaveRestoreSupport()) != nil
+        // The previous machine's GPU must let go of the renderer first: there
+        // is one per process.
+        retireDevices()
+        let devices = ExperimentalVirtioDevice.devices(atLaunch: launchDevices, for: configuration)
+        let output = try VZMachineBuilder.build(configuration, bundle: bundle, experimental: devices)
+        experimentalDevices = devices
+        // What a guest has in the 3D GPU cannot be saved.
+        saveRestoreSupported = !devices.contains(.gpuVenus)
+            && (try? output.configuration.validateSaveRestoreSupport()) != nil
 
         tearDownSerial()
         let vm = VZVirtualMachine(configuration: output.configuration) // main queue
@@ -96,6 +119,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
             Self.onMain { backend.syncMachineState() }
         }
         machine = vm
+        machineRan = false
         probes = output.probes
         probeLogs = output.probeLogs
         self.configuration = configuration
@@ -113,7 +137,10 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
     public func start() async throws {
         let vm = try requireMachine()
         try VMLifecycle.check(.start, in: state)
-        guard vm.canStart else { throw VMError.backend("The virtual machine cannot start in its current state.") }
+        guard vm.canStart else {
+            retireDevices()
+            throw VMError.backend("The virtual machine cannot start in its current state.")
+        }
         state = .starting
         do {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -121,6 +148,7 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
             }
         } catch {
             state = .error(error.localizedDescription)
+            retireDevices()
             throw VMError.backend("Start failed: \(Self.describe(error))")
         }
         syncState(vm.state)
@@ -191,7 +219,10 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
 
     public func restoreState(from url: URL) async throws {
         let vm = try requireMachine()
-        guard saveRestoreSupported else { throw VMError.capabilityUnavailable("restore machine state for this configuration") }
+        guard saveRestoreSupported else {
+            retireDevices()
+            throw VMError.capabilityUnavailable("restore machine state for this configuration")
+        }
         try VMLifecycle.check(.restoreState, in: state)
         guard FileManager.default.fileExists(atPath: url.path) else { throw VMError.notFound(path: url.path) }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -280,6 +311,15 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         return machine
     }
 
+    /// Custom devices give up what they hold in this process: the 3D GPU
+    /// frees the renderer and the guest's graphics memory.
+    private func retireDevices() {
+        #if compiler(>=6.4)
+        guard #available(macOS 27, *) else { return }
+        for case let probe as CustomVirtioProbe in probes { probe.retire() }
+        #endif
+    }
+
     /// Re-read the machine's state. Call on the main actor (the VM's queue).
     private func syncMachineState() {
         if let machine { syncState(machine.state) }
@@ -298,6 +338,13 @@ public final class VZBackend: NSObject, VMBackend, VMDisplayProviding {
         case .saving: state = .saving
         case .restoring: state = .restoring
         @unknown default: break
+        }
+        if state.isActive {
+            machineRan = true
+        } else if machineRan {
+            // Not before the machine ran: a late notification from the
+            // previous one must not take this one's devices away.
+            retireDevices()
         }
     }
 

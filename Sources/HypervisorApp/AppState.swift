@@ -31,6 +31,15 @@ final class AppState {
             experimentalNotice = nil
         }
         do { try manager.reload() } catch { startupError = error.localizedDescription }
+        // -startVM NAME: select and start this VM as the app opens.
+        if let name = UserDefaults.standard.string(forKey: "startVM") {
+            if let bundle = manager.bundles.first(where: { $0.configuration.name == name }) {
+                selection = .vm(bundle.id)
+                perform(.start, on: bundle.id)
+            } else {
+                errorMessage = "No virtual machine is named “\(name)”."
+            }
+        }
     }
 
     /// Experimental devices for this launch only, never saved:

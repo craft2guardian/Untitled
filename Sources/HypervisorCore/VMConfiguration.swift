@@ -163,17 +163,33 @@ public struct DeviceOptions: Codable, Sendable, Equatable {
     public var audioOutput: Bool
     /// SPICE agent port for clipboard sharing (guest needs spice-vdagent).
     public var clipboardSharing: Bool
+    /// Experimental: a second, render-only GPU whose Vulkan and OpenGL work
+    /// runs on the host GPU (Documentation/GPU.md). Off unless turned on.
+    public var gpuAcceleration: Bool
 
     public init(serialConsole: Bool = true,
                 entropy: Bool = true,
                 memoryBalloon: Bool = true,
                 audioOutput: Bool = true,
-                clipboardSharing: Bool = true) {
+                clipboardSharing: Bool = true,
+                gpuAcceleration: Bool = false) {
         self.serialConsole = serialConsole
         self.entropy = entropy
         self.memoryBalloon = memoryBalloon
         self.audioOutput = audioOutput
         self.clipboardSharing = clipboardSharing
+        self.gpuAcceleration = gpuAcceleration
+    }
+
+    /// `gpuAcceleration` was added after 0.1.0: files without it mean "off".
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serialConsole = try c.decode(Bool.self, forKey: .serialConsole)
+        entropy = try c.decode(Bool.self, forKey: .entropy)
+        memoryBalloon = try c.decode(Bool.self, forKey: .memoryBalloon)
+        audioOutput = try c.decode(Bool.self, forKey: .audioOutput)
+        clipboardSharing = try c.decode(Bool.self, forKey: .clipboardSharing)
+        gpuAcceleration = try c.decodeIfPresent(Bool.self, forKey: .gpuAcceleration) ?? false
     }
 }
 

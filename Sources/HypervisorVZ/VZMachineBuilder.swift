@@ -97,8 +97,11 @@ enum VZMachineBuilder {
             throw VMError.capabilityUnavailable("custom VirtIO devices (they need macOS 27 or later)")
         }
         // Stable order so PCI slot assignment is the same on every boot.
-        let probes = ExperimentalVirtioDevice.allCases.filter(devices.contains).map {
-            CustomVirtioProbe.make($0, display: display)
+        let probes = try ExperimentalVirtioDevice.allCases.filter(devices.contains).map {
+            try CustomVirtioProbe.make($0, display: display)
+        }
+        if devices.contains(.gpuVenus), let tools = GPUHostFiles.guestTools() {
+            output.configuration.directorySharingDevices = [makeGuestToolsShare(tools)]
         }
         output.configuration.customVirtioDevices = probes.map { $0.makeConfiguration() }
         output.probes = probes
@@ -106,6 +109,14 @@ enum VZMachineBuilder {
         #else
         throw VMError.capabilityUnavailable("custom VirtIO devices (this build used an SDK older than macOS 27; rebuild with Xcode 27)")
         #endif
+    }
+
+    /// The GPU's guest setup script, shared read-only. In the guest:
+    /// `mount -t virtiofs hypervisor-gpu /mnt`.
+    static func makeGuestToolsShare(_ folder: URL) -> VZDirectorySharingDeviceConfiguration {
+        let device = VZVirtioFileSystemDeviceConfiguration(tag: GPUHostFiles.guestToolsTag)
+        device.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: folder, readOnly: true))
+        return device
     }
 
     // MARK: Platform

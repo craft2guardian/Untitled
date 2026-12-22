@@ -7,7 +7,8 @@ import HypervisorCore
 @MainActor
 public struct StandardBackendFactory: VMBackendFactory {
     /// Experimental custom VirtIO devices added to VZ machines this factory
-    /// makes. Never persisted: hvctl and the app enable them per run.
+    /// makes. Never persisted: hvctl and the app enable them per run. (The
+    /// GPU can also be turned on for one VM, in its configuration.)
     public var experimentalDevices: Set<ExperimentalVirtioDevice>
     /// When set, only VMs with one of these names get the experimental
     /// devices, so a real VM cannot pick them up by accident.
@@ -18,7 +19,7 @@ public struct StandardBackendFactory: VMBackendFactory {
         self.experimentalVMNames = experimentalVMNames
     }
 
-    /// The experimental devices for one VM.
+    /// The devices enabled for this run that one VM gets.
     public func experimentalDevices(for configuration: VMConfiguration) -> Set<ExperimentalVirtioDevice> {
         if let names = experimentalVMNames, !names.contains(configuration.name) { return [] }
         return experimentalDevices

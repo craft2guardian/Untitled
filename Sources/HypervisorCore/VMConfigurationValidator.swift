@@ -173,6 +173,11 @@ public enum VMConfigurationValidator {
             error(.display, "Display size must be between 640×480 and 8192×8192.")
         }
 
+        // Experimental GPU
+        if c.devices.gpuAcceleration {
+            warn(.display, "The 3D GPU is experimental. Expect up to 2 GiB more host memory use than the guest's \(ByteSize.format(c.memoryBytes)), and save unsaved work often. Only one running VM can use it.")
+        }
+
         return ValidationReport(issues: issues)
     }
 

@@ -43,7 +43,7 @@ Each stage is verified on the M5 before the next one starts.
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
-| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-21: on KosmicKrisp (not MoltenVK), Zink renders on the M5 with verified pixels, up to OpenGL ES 2.0 / OpenGL 2.1 only (no transform feedback). KWin composites on Zink but presents no frames: KosmicKrisp has no LINEAR render targets, so rendered buffers cannot be shared (below) |
+| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: on KosmicKrisp (not MoltenVK), Zink renders on the M5 with verified pixels, up to OpenGL ES 2.0 / OpenGL 2.1 only (no transform feedback). With experimental patches, a nested headless KWin composites and presents on it: glmark2 score 2,178 and 2,247 against 156 on llvmpipe (runs 31 and 32, below). Not the desktop session on the VM display yet |
 
 ### Display path (decided in stage 2b)
 
@@ -859,12 +859,15 @@ In the guest (run 27):
   logged no error for it (virglrenderer does not log failed
   allocations), so the cause is not known yet. The Venus shared memory
   region is 4 GiB and held 249 MB of blobs (154 created, 141 released).
-* Before glmark2, KWin presented 0 frames with only Konsole, as in every
-  run so far. So Konsole's frames still do not get through.
+* Before glmark2, the test counted 0 presented frames with only Konsole.
+  That was a counting error (run 33, below).
 * Host counters: 35,505 SUBMIT_3D, 17,414 fences signalled, 14 contexts.
   The run ended at its 720 s timeout.
 
 ### Runs 28 and 29: where the allocation fails, and a host memory kill
+
+*Runs 31 to 33 below explain most of this. The guess about undersized
+buffers was wrong.*
 
 * **The failing allocation is refused in the guest.** With a host build
   that logs every failed `vkAllocateMemory` (and the exporter's size for
@@ -893,15 +896,75 @@ In the guest (run 27):
   without a memory guard. Where the memory goes is not measured yet.
   Run 27 ran its full 720 s and was not killed.
 
-Next: a memory guard that stops hvctl above a set footprint and samples
-it over time, then Konsole's buffer sizes.
+### Runs 30 to 33: the fence bug, and KWin at full speed
+
+From run 30 on, a script on the Mac samples hvctl's memory about every
+5 s and stops it above 6 GB. It never had to.
+
+**Run 30: hvctl crashed** (SIGSEGV) at about 230 s, at 421 MB. The crash
+report shows a write to address 0 in `venus_state_cb_retire_fence`, on a
+Venus queue thread. The in-process Venus context (patch 0003, ported from
+krunkit) had two bugs there:
+
+* Its fence lists had no lock, although fences are queued on the device's
+  thread and retired on the Venus queue threads.
+* Each queued fence has a per-ring sequence number, but the retire
+  callback compared it with the global fence ID. One finished fence could
+  therefore also signal later ones that were still pending.
+
+Patch **0014** (main series) locks the lists and hands the sequence number
+to vkr. The lock is never held across calls into vkr or the device.
+
+**Timings taken before 0014 may be too short** where they relied on
+fences, because a fence could signal early. That covers this file's
+earlier Zink and Venus numbers on virglrenderer 1.3.0. They have not been
+measured again. Pixel checks are not affected.
+
+**Runs 31 and 32, with 0014.** Same nested KWin and scenes as the llvmpipe
+baseline (run 13), 1920×1080, 4 vCPU:
+
+| glmark2-es2-wayland, fullscreen, no vsync | Run 31 FPS | Run 32 FPS | llvmpipe FPS (run 13) |
+|---|---|---|---|
+| build (use-vbo=true) | 2,756 | 2,892 | 242 |
+| texture | 2,500 | 2,535 | 231 |
+| effect2d | 2,592 | 2,661 | 131 |
+| desktop | 870 | 905 | 26 |
+| score | 2,178 | 2,247 | 156 |
+| KWin frames presented | 1,726 in 33.3 s (51.9/s) | 1,829 in 33.3 s (54.9/s) | 1,497 in 33.8 s (44.2/s) |
+| KWin CPU | 15% of one core | 16% of one core | 78% of one core |
+
+* FPS is what glmark2 rendered; KWin shows at most 60 frames per second.
+* Both runs lasted the full 720 s. hvctl peaked at 408 MB and 266 MB and
+  did not grow over time. Run 31 signalled 143,503 fences.
+* glmark2's stall and the ~1 frame per second of runs 27 to 29 are gone.
+* The memory growth of run 29 did not come back. The unlocked lists are a
+  likely cause but this is not proven: run 29 left no memory profile.
+* Run 31's glmark2 screenshot shows the effect2d scene. Its lower part is
+  black and its checksum does not match, so it was probably damaged on
+  the serial console.
+
+**The failing 800×524 allocation is harmless.** Konsole's Wayland log
+shows two `wl_shm` (shared memory) buffers of exactly 800×524 with stride
+3,328. KWin tries to import them through `/dev/udmabuf`; that is guest
+memory, which Venus cannot import. Without `/dev/udmabuf` (run 32,
+`NO_UDMABUF=1`) the error is gone. In both cases Konsole is drawn, so
+KWin falls back to copying the window.
+
+**Run 33: Konsole's frames were always counted wrong.** KWin buffers its
+frame log. With only Konsole, the test counted 0 frames while KWin ran and
+20 after it had exited (llvmpipe: 0, then 13), with no "Rendering a layer
+failed" in the log. So the zero counts before glmark2 in earlier runs say
+nothing, and other small counts can be too low. Runs 13 to 17 really did
+fail: their KWin logs have the layer error for every frame.
 
 ### Not yet tested
 
-* **Composition onto the framework's display (card0).** Even with frames,
-  they would have to be copied through the CPU, about 0.15 ms per
+* **The real desktop session.** All KWin results are from a nested,
+  headless KWin. Plasma itself still renders on llvmpipe.
+* **Composition onto the framework's display (card0).** KWin's frames
+  would have to be copied through the CPU, about 0.15 ms per
   1920×1200 frame (stage 3b).
-* **Stability.** No run went on for more than about ten minutes. Custom
+* **Stability.** No run went on for more than 12 minutes. Custom
   border colours are an experimental option in KosmicKrisp.
 
 ### Ways forward
@@ -909,9 +972,8 @@ it over time, then Konsole's buffer sizes.
 1. **Linear render targets in KosmicKrisp.** Make LINEAR colour attachments
    possible, with input attachments that do not use texture arrays for
    them. This is driver work in Mesa. A first experimental patch is described above
-   (runs 18–27). With it and 0013, KWin composites glmark2's frames on
-   the GPU, at 0.6 per second so far, and glmark2 stalls after its
-   first scene.
+   (runs 18–33). With it, 0010, 0013 and 0014, a nested KWin composites
+   on the GPU at 52 to 55 frames per second.
 2. **Optimal images behind the LINEAR modifier.** Every user of these
    buffers is a Venus context in the same host process with the same
    driver. The host could therefore back LINEAR-modifier images with

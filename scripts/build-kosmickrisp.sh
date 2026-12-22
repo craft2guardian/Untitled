@@ -22,7 +22,7 @@
 #      MESA_KK_EXPERIMENTAL=custom_border   (Zink warns without custom border colours)
 #
 # HYPERVISOR_GPU_EXPERIMENTAL=1 builds the stack KWin on Zink needs (GPU.md,
-# runs 20-27) into separate folders (prefix-kk-exp, prefix-kk13-exp and
+# runs 20-33) into separate folders (prefix-kk-exp, prefix-kk13-exp and
 # src/*-exp): KosmicKrisp with scripts/patches/mesa-26.3.2-kosmickrisp, and
 # virglrenderer with experimental/ patches merged into the series by number.
 # Run it with MESA_KK_EXPERIMENTAL=custom_border,linear_render_target.

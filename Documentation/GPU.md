@@ -1129,9 +1129,26 @@ disk with ext4, booted through EFI, SELinux enforcing, 4 vCPUs, 4 GiB, run by
 | Same VM started again in one process | Starts. hvctl's memory had dropped from 1,045 to 320 MB after the first run |
 
 In the **app** (`-startVM`), the same guest also ran Plasma on the GPU without
-crashes and powered off from inside. glmark2 scored 1,296 there, about half
-the hvctl result; the cause was not measured. The app's memory was not
-recorded during that run.
+crashes and powered off from inside. glmark2 scored 1,296 there against about 2,450 under hvctl, because the app
+gave the guest a display of 3416×1754 instead of 1920×1200: hvctl scores
+1,394 at that size.
+
+**Day-to-day use** (`scripts/guest/desktop-feel-test.sh`, counting frames
+flushed to the guest's display; a moving Konsole window, 1080p60 VP9 video,
+and a long page scrolling):
+
+| | hvctl, 1920×1200 | hvctl, 3416×1754 | app, 3416×1754 |
+|---|---|---|---|
+| Window move | 60.1/s, 0 late | 60.0/s, 0 late | 60.4/s, 0 late |
+| mpv full screen | 59.8/s, 2 late | 59.8/s, 3 late | 60.2/s, 1 late |
+| Firefox video | 60.0/s, 1 late | 60.2/s, 0 late | 60.0/s, 3 late |
+| Firefox scrolling | 60.0/s, 1 late | 60.1/s, 0 late | 60.2/s, 0 late |
+
+"Late" is a gap over 25 ms in 10 to 12 s. KWin used 6 to 14% of one core.
+Firefox used 0.6 to 0.9 of a core, so it draws mostly on the CPU. mpv dropped
+3 to 8 frames in some runs. What the app's view then shows on the Mac's own
+screen was not measured, nor was the first use after setup, when shaders are
+compiled.
 
 ### Not yet tested
 

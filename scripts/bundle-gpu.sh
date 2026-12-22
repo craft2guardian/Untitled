@@ -40,7 +40,7 @@ cp -L "$LOADER" "$LIB/libvulkan.1.dylib"
 cp -L "$EPOXY" "$LIB/libepoxy.0.dylib"
 cp -L "$SPIRV" "$LIB/libSPIRV-Tools.dylib"
 chmod u+w "$LIB"/*.dylib
-cp "$ROOT/scripts/guest/gpu-setup.sh" "$RES/guest/gpu-setup.sh"
+cp "$ROOT/scripts/guest/gpu-setup.sh" "$ROOT/scripts/guest/desktop-feel-test.sh" "$RES/guest/"
 # The loader takes library_path relative to the manifest's own folder.
 cat > "$RES/kosmickrisp_icd.json" <<JSON
 {

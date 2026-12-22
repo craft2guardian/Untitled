@@ -1,14 +1,20 @@
 #!/bin/bash
 # Day-to-day smoothness of a running Plasma session: frames that reach the
 # display while a window moves, and while video plays in mpv and Firefox
-# (Documentation/GPU.md). Installs mpv and ffmpeg-free; for test VMs.
-# Use, as the logged-in user: bash desktop-feel-test.sh [move] [mpv] [firefox]
+# (Documentation/GPU.md). The app shares it with the VM next to gpu-setup.sh.
+# Use, as the logged-in user:
+#   bash /mnt/desktop-feel-test.sh                      window move and Firefox scrolling
+#   bash /mnt/desktop-feel-test.sh move mpv video scroll    everything; installs mpv and ffmpeg-free
+# The results also go to the VM's serial console (console.log on the Mac).
+[ "$(id -u)" != 0 ] || { echo "run this without sudo"; exit 1; }
+sudo -v || exit 1
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 export WAYLAND_DISPLAY=$(cd $XDG_RUNTIME_DIR && ls -d wayland-? | head -1) QT_QPA_PLATFORM=wayland MOZ_ENABLE_WAYLAND=1
 G=/etc/systemd/user-environment-generators/90-hypervisor-gpu
 [ -x $G ] && { set -a; eval "$($G)"; set +a; }
 TR=/sys/kernel/tracing
+exec > >(sudo tee /dev/hvc0) 2>&1
 W=~/feel; mkdir -p $W
 
 kwinscript() { # file: runs it, prints its id
@@ -40,13 +46,14 @@ print(f"FEEL {label}: {len(t)/secs:.1f} frames/s, gap ms p50 {q(.5):.1f} p95 {q(
 }
 
 echo "FEEL display $(gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.supportInformation | sed 's/\\n/\n/g' | grep -E 'Geometry|renderer string|Scale' | tr '\n' ' ')"
-if [ ! -f $W/v60.webm ]; then
-    sudo dnf -y -q install mpv ffmpeg-free firefox 2>&1 | tail -1
+echo "FEEL guest: up $(awk '{print int($1/60)}' /proc/uptime) min, load $(cut -d' ' -f1-3 /proc/loadavg), free $(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo) MB, udmabuf $(ls /dev/udmabuf 2>/dev/null || echo none), busiest: $(ps -eo %cpu,comm --sort=-%cpu | sed -n 2,6p | tr -s ' ' | tr '\n' ',')"
+make_video() {
+    [ -f $W/v60.webm ] && return
+    sudo dnf -y -q install mpv ffmpeg-free 2>&1 | tail -1
     ffmpeg -v error -y -f lavfi -i testsrc2=s=1920x1080:r=60:d=30 -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -b:v 8M $W/v60.webm
-    ls -l $W/v60.webm
-fi
+}
 
-for t in ${*:-move mpv firefox}; do case $t in
+for t in ${*:-move scroll}; do case $t in
 move)
     konsole >/dev/null 2>&1 & p=$!; sleep 5
     cat >$W/move.js <<'JS'
@@ -62,34 +69,29 @@ JS
     measure "window move" 10
     unkwin feelmove; kill $p; sleep 2 ;;
 mpv)
-    for vo in ${VOS:-gpu wlshm dmabuf-wayland}; do
+    make_video
+    for vo in ${VOS:-gpu wlshm}; do
         mpv --no-config --vo=$vo --gpu-api=opengl --hwdec=no --no-audio --fullscreen $W/v60.webm >$W/mpv-$vo.txt 2>&1 & p=$!
         sleep 6; measure "mpv $vo 1080p60 fullscreen" 12
         kill -INT $p; wait $p 2>/dev/null
         echo "FEEL   mpv $vo: $(tr '\r' '\n' <$W/mpv-$vo.txt | grep -oE 'Dropped: [0-9]+' | tail -1) $(grep -E '^VO|rror|Failed' $W/mpv-$vo.txt | head -3 | tr '\n' ' ')"
     done ;;
-firefox)
+video | scroll)
+    [ $t = video ] && make_video
     cat >$W/v.html <<'HTML'
-<body style="margin:0;background:#222"><video id=v src=v60.webm autoplay muted loop style="width:100%"></video><script>
-let l=0; setInterval(()=>{let q=v.getVideoPlaybackQuality(); document.title="VQ t="+v.currentTime.toFixed(1)+" total="+q.totalVideoFrames+" dropped="+q.droppedVideoFrames; },1000)</script>
+<body style="margin:0;background:#222"><video id=v src=v60.webm autoplay muted loop style="width:100%"></video>
 HTML
     cat >$W/s.html <<'HTML'
 <body style="font:18px sans-serif"><script>
 for (let i=0;i<400;i++) document.write("<p style='background:hsl("+i*7%360+",60%,85%);padding:12px;border-radius:8px;box-shadow:0 2px 6px #888'>Paragraph "+i+" "+"lorem ipsum dolor sit amet ".repeat(12)+"</p>");
 let n=0,s=performance.now(),last=s,bad=0; function f(t){n++; if(t-last>25)bad++; last=t; scrollTo(0,(n*12)%20000); if(n%60==0) document.title="SC fps="+(1000*n/(t-s)).toFixed(1)+" late="+bad; requestAnimationFrame(f)} requestAnimationFrame(f)</script>
 HTML
-    cat >$W/title.js <<'JS'
-workspace.windowList().forEach(function (w) { if (/VQ |SC /.test(w.caption)) print("FEELTITLE " + w.caption); });
-JS
-    for page in v s; do
-        rm -rf $W/prof; mkdir -p $W/prof
-        printf 'user_pref("browser.shell.checkDefaultBrowser", false);\nuser_pref("browser.aboutwelcome.enabled", false);\nuser_pref("datareporting.policy.dataSubmissionEnabled", false);\nuser_pref("media.autoplay.default", 0);\n%s\n' "$FFPREFS" >$W/prof/user.js
-        firefox --profile $W/prof --new-instance "file://$W/$page.html" >$W/ff-$page.txt 2>&1 & p=$!
-        sleep 14; measure "firefox $page" 12
-        since=$(date '+%Y-%m-%d %H:%M:%S'); kwinscript $W/title.js feeltitle$page; sleep 1; unkwin feeltitle$page
-        echo "FEEL   page says: $(journalctl --user --since "$since" -o cat | grep -o 'FEELTITLE.*' | tail -1)"
-        echo "FEEL   firefox maps: $(for i in $(pgrep -f "$W/prof|firefox"); do sudo grep -ohE 'libvulkan_[a-z_]+\.so|libgallium[^ ]*' /proc/$i/maps 2>/dev/null; done | sort | uniq -c | wc -l) lines; top: $(ps -eo %cpu,comm --sort=-%cpu | sed -n 2,5p | tr '\n' ' ')"
-        kill $p; pkill firefox; sleep 3
-    done ;;
+    page=${t:0:1}
+    rm -rf $W/prof; mkdir -p $W/prof
+    printf 'user_pref("browser.shell.checkDefaultBrowser", false);\nuser_pref("browser.aboutwelcome.enabled", false);\nuser_pref("datareporting.policy.dataSubmissionEnabled", false);\nuser_pref("media.autoplay.default", 0);\n%s\n' "$FFPREFS" >$W/prof/user.js
+    firefox --profile $W/prof --new-instance "file://$W/$page.html" >$W/ff-$page.txt 2>&1 & p=$!
+    sleep 14; measure "firefox $t" 12
+    echo "FEEL   busiest: $(ps -eo %cpu,comm --sort=-%cpu | sed -n 2,5p | tr '\n' ' ')"
+    kill $p; wait $p 2>/dev/null; sleep 2 ;;
 esac; done
-echo "FEEL done"
+echo "FEEL done"; sleep 1

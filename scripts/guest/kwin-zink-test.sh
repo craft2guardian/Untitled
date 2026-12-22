@@ -88,7 +88,9 @@ inner() { # runs inside dbus-run-session
     fi
     echo "-- supportInformation"
     support_info
-    WAYLAND_DISPLAY=$W QT_QPA_PLATFORM=wayland konsole >/dev/null 2>&1 &
+    # KONSOLE_WAYLAND_DEBUG=1 logs Konsole's Wayland requests (its dma-buf buffers)
+    WAYLAND_DISPLAY=$W QT_QPA_PLATFORM=wayland env ${KONSOLE_WAYLAND_DEBUG:+WAYLAND_DEBUG=client} \
+        konsole >"/tmp/konsole-$label.log" 2>&1 &
     sleep 8
     if [ "${TRACE:-0}" = 1 ]; then
         vg_trace_on
@@ -145,6 +147,16 @@ inner() { # runs inside dbus-run-session
     echo "-- kwin process: $(ps -o etime=,time=,rss= -p $K)"
     kill $K 2>/dev/null
     wait $K 2>/dev/null
+    # Mesa and Venus messages of the clients (VN_DEBUG=result names failed calls)
+    echo "-- konsole log, Mesa and Venus lines:"
+    grep -iE 'mesa|vn_|venus|zink|vk_|egl|error|fail' "/tmp/konsole-$label.log" | grep -v '^\[' | uniq -c | head -40
+    if [ -n "${KONSOLE_WAYLAND_DEBUG:-}" ]; then
+        echo "-- konsole dma-buf requests (first 30):"
+        grep -E 'zwp_linux_buffer_params_v1.*(add|create)|wl_surface.*attach' "/tmp/konsole-$label.log" |
+            sed 's/^\[[^]]*\] *//' | head -30
+    fi
+    echo "-- glmark2 log, Mesa and Venus lines:"
+    grep -iE 'mesa|vn_|venus|zink|vk_|error|fail' "/tmp/glmark-$label.txt" | uniq -c | head -40
     if [ "${FULL_LOG:-0}" = 1 ]; then
         echo "-- kwin log, whole:"
         cat "/tmp/kw-$label.log"

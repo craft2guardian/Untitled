@@ -864,8 +864,37 @@ In the guest (run 27):
 * Host counters: 35,505 SUBMIT_3D, 17,414 fences signalled, 14 contexts.
   The run ended at its 720 s timeout.
 
-Next: find which allocation fails and why, and why frames come at 0.6 per
-second.
+### Runs 28 and 29: where the allocation fails, and a host memory kill
+
+* **The failing allocation is refused in the guest.** With a host build
+  that logs every failed `vkAllocateMemory` (and the exporter's size for
+  imports), run 28 logged none, while Zink in KWin logged
+  `couldn't allocate memory: heap=0 size=1743872` four times. So the
+  guest's Venus driver refuses it before anything reaches the host.
+  1,743,872 = 3,328 × 524. `VN_DEBUG=result` printed nothing in this
+  guest (Mesa probably filters its info-level messages). Run 28's ZG
+  test ran on llvmpipe because the feed skipped the guest's Mesa
+  upgrade step; that failure was the test setup, not the stack.
+* **Host trace (run 29, `VKR_APPLE_TRACE=1`).** KWin asked the host for
+  two 800×524 images with pitch 3328, which need 1,743,872 bytes. The
+  host logged no 1,743,872-byte export. The closest were two exports of
+  1,736,704 bytes, 7,168 bytes short. Mesa's Venus driver refuses a
+  dma-buf import whose blob is smaller than the requested size, which
+  fits, but which client made those buffers is not confirmed: Konsole's
+  Wayland log (now in `kwin-zink-test.sh`, `KONSOLE_WAYLAND_DEBUG=1`)
+  was lost when the run was killed.
+* **Frames.** In run 29, KWin presented 213 frames in 197 s (1.1 per
+  second) during the glmark2 run, with 0.82 s of KWin CPU. Run 28
+  presented none. Like run 27, glmark2 did not get past its first scene.
+* **Run 29 was killed by macOS.** At about 12 minutes, the kernel killed
+  hvctl "due to low-swap": hvctl had "greater than 50% of compressed
+  memory". Safari's WebKit processes restarted in the same second. So
+  this stack leaks host memory, a lot of it, and runs must not go on
+  without a memory guard. Where the memory goes is not measured yet.
+  Run 27 ran its full 720 s and was not killed.
+
+Next: a memory guard that stops hvctl above a set footprint and samples
+it over time, then Konsole's buffer sizes.
 
 ### Not yet tested
 

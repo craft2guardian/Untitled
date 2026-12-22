@@ -6,6 +6,7 @@
 - First real boot on the target M5 (macOS 27.3): Fedora 45 aarch64 kernel to systemd in 5.6 s, VM start 0.13 s.
 
 ### Fixed
+- `scripts/build.sh` overwrote `build/hvctl` in place, after which macOS could kill it on start ("Killed: 9").
 - `hvctl` crashed on start (`MainActor.assumeIsolated` trap): it parked the main thread with `dispatchMain()`. It now runs `RunLoop.main`.
 - VZ callbacks no longer assume they arrive on the main thread.
 - Scrambled console: the backend event stream had two consumers. `VMSession` is now the only one and fans out through `subscribe()` (with console replay); the VZ stream no longer drops events.
@@ -29,6 +30,8 @@
 - GPU work, stage 5, runs 28-29: the failing Zink allocation is refused in the guest, not on the host (an 800×524 import with pitch 3,328 needs 1,743,872 bytes; the closest exported buffers are 1,736,704 bytes). Run 29 was killed by macOS for low swap after about 12 minutes: the experimental stack leaks host memory, cause not measured yet. `kwin-zink-test.sh` can log Konsole's Wayland requests (`KONSOLE_WAYLAND_DEBUG=1`).
 - GPU work, stage 5, runs 30-33: virglrenderer patch 0014 fixes the in-process Venus context's fences (no locking, and early signals from comparing the wrong number), which crashed hvctl and stalled the guest. Verified in the guest: the nested KWin on Zink presents 52 to 55 frames per second and glmark2 scores 2,178 and 2,247, against 156 on llvmpipe, with hvctl's memory flat for 12 minutes. Earlier "0 frames" counts with only Konsole were a counting error, and the failing 800×524 allocation is a harmless import attempt that KWin replaces with a copy. The memory growth that got run 29 killed did not come back; its cause is not proven.
 - virtio-gpu: blobs of a destroyed context stay mapped until the guest unmaps or releases them, through an alias of the renderer's pages. Removing them at once is the suspected cause of a VM crash with the real Plasma session on Zink (run 35). With this, the real Plasma session of a live guest ran on the M5 and showed on the VM display (run 36): glmark2 2,422 against 149 in software. It survived a 12-minute soak of opening, loading and killing apps with hvctl steady at up to 2 GB (run 38). New guest tests: `plasma-session-test.sh` and `scanout-grab.py`.
+- **Experimental 3D GPU as a setting for each VM, off by default** (Settings › Experimental 3D GPU, or `hvctl gpu NAME on|off`; Documentation/GPU.md, "Using it"). `HYPERVISOR_GPU=1 scripts/build.sh` puts the host libraries in the app, and `scripts/guest/gpu-setup.sh` sets up Fedora with one command. Verified on the M5 under hvctl with a disposable installed Fedora 45: the whole Plasma session renders on the Mac's GPU, glmark2 2,437 against 189 in software, and it returns to software when the GPU is turned off. The app's window is not verified yet.
+- `HYPERVISOR_LIBRARY` selects another VM library folder, `-startVM NAME` makes the app start a VM as it opens, and `hvctl run` takes `--timeout`.
 - `hvctl boot-kernel --timeout SECONDS` force-stops the throwaway VM, for unattended runs.
 
 ## [0.1.0] — 2026-12-21

@@ -1,8 +1,48 @@
 # GPU acceleration: plan and status
 
-**Status: no GPU acceleration yet.** Linux guests get Virtualization.framework's
-2D VirtIO GPU, and KDE Plasma renders with Mesa llvmpipe on the guest vCPUs.
-This page tracks the work to change that and records what has been verified.
+**Status: experimental, off by default.** Normally Linux guests get
+Virtualization.framework's 2D VirtIO GPU, and KDE Plasma renders with Mesa
+llvmpipe on the guest vCPUs. A VM can turn on our experimental 3D GPU, which
+renders on the Mac's GPU: see [Using it](#using-it). The rest of this page
+records how it was built and what has been verified.
+
+## Using it
+
+Needs macOS 27, the macOS 27 SDK, and Fedora with Mesa 26.3.2 or later (the
+setup script updates it).
+
+1. **Build the host libraries**, then an app with them inside:
+
+   ```bash
+   scripts/build-venus-deps.sh
+   HYPERVISOR_GPU_EXPERIMENTAL=1 scripts/build-kosmickrisp.sh
+   HYPERVISOR_GPU=1 scripts/build.sh
+   ```
+
+   The experimental library build has not been run from scratch yet: the
+   tested libraries were built step by step with the same patches.
+2. **Turn it on** for one stopped VM: Settings › Experimental 3D GPU in the
+   app, or `hvctl gpu NAME on`.
+3. **Set up Fedora once**, in a terminal in the VM, then restart the VM:
+
+   ```bash
+   sudo mount -t virtiofs hypervisor-gpu /mnt && sudo bash /mnt/gpu-setup.sh install
+   ```
+
+`gpu-setup.sh status` shows whether the GPU is in use, and `remove` undoes the
+setup. The guest looks for the GPU at every boot, so with the GPU turned off
+in the settings it renders in software again. That is also the way out if
+the desktop does not come up.
+
+What to expect:
+
+* OpenGL ES 2.0 and OpenGL 2.1 only. Software rendering offers newer versions
+  (OpenGL ES 3.2), so a program that needs them does not run on the GPU.
+* Up to about 2 GB more memory on the Mac, on top of the VM's own.
+* One running VM at a time in the app. A second one should refuse to start
+  and say why (not tested yet).
+* No saving and restoring of the machine state.
+* `/dev/udmabuf` is removed in the guest while the GPU is in use.
 
 ## Why a route exists now
 
@@ -43,7 +83,8 @@ Each stage is verified on the M5 before the next one starts.
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
-| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: with experimental patches, the real Plasma session of a live guest composites on the M5 and shows on the VM display: glmark2 2,422 against 149 in software (run 36), and it held up for 12 minutes of opening, loading and killing apps (run 38). OpenGL ES 2.0 / OpenGL 2.1 only. Costs up to 2 GB of host memory. Not in the app or an installed VM yet |
+| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: with experimental patches, the real Plasma session of a live guest composites on the M5 and shows on the VM display: glmark2 2,422 against 149 in software (run 36), and it held up for 12 minutes of opening, loading and killing apps (run 38). OpenGL ES 2.0 / OpenGL 2.1 only. Costs up to 2 GB of host memory |
+| 6 | A setting per VM, for installed systems | ◐ 2026-12-22: works in an installed Fedora under hvctl (below); the app's window is not verified yet |
 
 ### Display path (decided in stage 2b)
 
@@ -1048,10 +1089,51 @@ as IOAccelerator (Metal) memory in about 6,800 regions. All blobs of run 36
 together were 0.76 GB. 1.3 GB was still held seconds before the VM stopped
 (run 38). The user of a 16 GB Mac pays this on top of the VM's own memory.
 
+## Stage 6: a setting for each VM
+
+`DeviceOptions.gpuAcceleration` in config.json, false by default and in files
+from before it existed.
+
+* **Host libraries.** `scripts/bundle-gpu.sh` copies virglrenderer, libepoxy,
+  the Vulkan loader, KosmicKrisp and SPIRV-Tools into the app and points them
+  at each other, so nothing comes from the build folder or Homebrew.
+  `GPUHostFiles` finds them, for hvctl too when it sits next to the app. An
+  ad-hoc signed program with the hardened runtime loads them on macOS 27.3
+  with only the virtualization entitlement, so no exception to library
+  validation is needed.
+* **No silent fallback.** Without the libraries, or with the GPU already in use
+  by another VM, the VM does not start and the error says why.
+* **One renderer per process.** virglrenderer can be initialised only once.
+  `VirglRenderer` is now one VM's turn with it: when the machine stops, all it
+  left in the renderer is released, and the next VM (or the same one again)
+  takes over.
+* **The guest** (`scripts/guest/gpu-setup.sh`, shared read-only over virtiofs):
+  a boot service finds a virtio-gpu that has no outputs and negotiated
+  CONTEXT_INIT, and a systemd environment generator points the user's session
+  at it.
+
+### Verified on the M5 (2026-12-22)
+
+A new disposable VM: Fedora 45 KDE copied from the live image to a virtual
+disk with ext4, booted through EFI, SELinux enforcing, 4 vCPUs, 4 GiB, run by
+`hvctl run`.
+
+| Step | Result |
+|---|---|
+| GPU on, guest not set up | Desktop works in software (llvmpipe) as before |
+| One setup command, restart in the guest | KWin and plasmashell run on "zink Vulkan 1.4(Virtio-GPU Venus (Apple M5))"; no failed units, no crashes |
+| glmark2-es2, full screen | 2,437 and 2,479 |
+| Restart in the guest while glmark2 runs | Comes back on the GPU |
+| Power off | hvctl exits normally; 283 blobs mapped and unmapped |
+| GPU off, same guest | Back to llvmpipe by itself, no failed units; glmark2 189 |
+| Same VM started again in one process | Starts. hvctl's memory had dropped from 1,045 to 320 MB after the first run |
+
 ### Not yet tested
 
-* **An installed VM, and the HYPERVISOR app's window.** Run 36 was a live
-  guest under hvctl, without a window.
+* **The HYPERVISOR app's window**, and results from the second run in one
+  process.
+* **An installation made by Fedora's own installer**, or an existing one with
+  the user's own settings.
 * **The cost of the copy to the framework's display (card0).** Frames are copied through the CPU, about 0.15 ms per
   1920×1200 frame (stage 3b).
 * **Stability over hours, video, games, suspend, and the lock screen.** The

@@ -102,7 +102,7 @@ build/hvctl detach-media "Fedora KDE"
 
 ## Known limitations
 
-* No 3D acceleration for Linux guests yet. KDE renders with llvmpipe. Work towards a Venus/Vulkan virtio-gpu on macOS 27's custom VirtIO devices is tracked in [Documentation/GPU.md](Documentation/GPU.md) (stages 1–2 done: our own virtio-gpu drove Fedora's KDE desktop; it now runs render-only next to Apple's display GPU, which keeps input).
+* 3D acceleration is experimental and off by default. Without it, KDE renders with llvmpipe on the guest CPUs. It needs macOS 27, extra libraries and a one-time setup in the guest: see [Documentation/GPU.md](Documentation/GPU.md).
 * No disk snapshots. Only save/restore of the whole paused machine is available.
 * NAT networking only. Bridged mode needs a restricted entitlement.
 * Guest-internal metrics (CPU, disk and network inside the guest) are not collected. Monitoring shows host-measured values only.

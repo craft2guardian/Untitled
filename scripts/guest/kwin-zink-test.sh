@@ -100,6 +100,16 @@ inner() { # runs inside dbus-run-session
     fi
     WAYLAND_DISPLAY=$W timeout 30 spectacle -b -n -f -o "/tmp/shot-$label.png" >/dev/null 2>&1
     echo "-- screenshot 1 (Konsole): $(stat -c %s "/tmp/shot-$label.png" 2>/dev/null || echo none) bytes"
+    if [ "${KONSOLE_ONLY:-0}" = 1 ]; then
+        # KWin may buffer its frame log: count again once it has exited
+        echo "-- KWin still running, frames logged: $(frames "$label")"
+        kill $K 2>/dev/null
+        wait $K 2>/dev/null
+        echo "-- KWin exited, frames logged: $(frames "$label")"
+        echo "-- layer failures in the KWin log: $(grep -c 'Rendering a layer failed' "/tmp/kw-$label.log")"
+        for f in /tmp/kwperf-"$label"/*.csv; do echo "-- $(basename "$f"): $(wc -c <"$f") bytes"; head -4 "$f"; done
+        return
+    fi
 
     echo "-- glmark2 --validate"
     [ "${TRACE:-0}" = 1 ] && vg_trace_on

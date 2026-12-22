@@ -1,0 +1,223 @@
+From 99a911aa873ba33d9c4785e69ba18c494667bbe0 Mon Sep 17 00:00:00 2001
+From: hv <hv@localhost>
+Date: Tue, 22 Dec 2026 18:55:19 +1030
+Subject: [PATCH] venus: lock the in-process context's fences, compare real
+ seqnos
+
+Fences are queued on the caller's thread and retired on the vkr queue
+threads, but the lists had no lock: they got corrupted (seen as a NULL write
+in venus_state_cb_retire_fence). Lock them, without holding the lock across
+vkr or fence_retire.
+
+Also give vkr the per-timeline seqno instead of the fence_id. The retire
+callback compares that number with the seqnos of the queued fences, so one
+signaled fence retired later ones that were still pending.
+---
+ src/venus_context.c | 85 +++++++++++++++++++++++++--------------------
+ 1 file changed, 48 insertions(+), 37 deletions(-)
+
+diff --git a/src/venus_context.c b/src/venus_context.c
+index 2e294b6..0ddbcb3 100644
+--- a/src/venus_context.c
++++ b/src/venus_context.c
+@@ -9,6 +9,7 @@
+ 
+ #include "venus/vkr_renderer.h"
+ 
++#include <pthread.h>
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -21,6 +22,13 @@ struct venus_fence {
+ 
+ struct list_head contexts;
+ 
++/* Protects the contexts list and every context's fence lists. Fences are
++ * submitted on the caller's thread and retired on the vkr queue threads
++ * (VKR_RENDERER_ASYNC_FENCE_CB). It is never held while calling into vkr or
++ * into fence_retire: vkr may retire a fence from within submit_fence.
++ */
++static pthread_mutex_t venus_fence_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ static inline void
+ venus_context_resource_add(struct venus_context *ctx, uint32_t res_id)
+ {
+@@ -178,30 +186,18 @@ venus_context_alloc_fence(struct venus_context *ctx)
+ {
+    struct venus_fence *fence = NULL;
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
+    if (!list_is_empty(&ctx->free_fences)) {
+       fence = list_first_entry(&ctx->free_fences, struct venus_fence, head);
+       list_del(&fence->head);
+    }
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
+-
+    return fence ? fence : malloc(sizeof(*fence));
+ }
+ 
+ static void
+ venus_context_free_fence(struct venus_context *ctx, struct venus_fence *fence)
+ {
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->free_fences_mutex);
+-
+    list_add(&fence->head, &ctx->free_fences);
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->free_fences_mutex);
+ }
+ 
+ #if 0
+@@ -216,22 +212,28 @@ static void
+ venus_context_retire_fences_internal(struct venus_context *ctx, uint32_t ring_idx, uint32_t seqno)
+ {
+    struct venus_timeline *timeline = &ctx->timelines[ring_idx];
++   struct list_head retired;
++   list_inithead(&retired);
+ 
++   pthread_mutex_lock(&venus_fence_mutex);
+    timeline->cur_seqno = seqno;
+-   //timeline->cur_seqno_stall_count = 0;
+-
+-   //fprintf(stderr, "%s: ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
+-
+    list_for_each_entry_safe (struct venus_fence, fence, &timeline->fences, head) {
+       if (!venus_fence_is_signaled(fence, timeline->cur_seqno))
+-         return;
++         break;
++      list_del(&fence->head);
++      list_addtail(&fence->head, &retired);
++   }
++   pthread_mutex_unlock(&venus_fence_mutex);
+ 
+-      //fprintf(stderr, "%s: fence_retire ring_idx=%d seqno=%d\n", __func__, ring_idx, seqno);
++   list_for_each_entry_safe (struct venus_fence, fence, &retired, head)
+       ctx->base.fence_retire(&ctx->base, ring_idx, fence->fence_id);
+ 
++   pthread_mutex_lock(&venus_fence_mutex);
++   list_for_each_entry_safe (struct venus_fence, fence, &retired, head) {
+       list_del(&fence->head);
+       venus_context_free_fence(ctx, fence);
+    }
++   pthread_mutex_unlock(&venus_fence_mutex);
+ }
+ 
+ static void
+@@ -283,38 +285,35 @@ venus_context_submit_fence(struct virgl_context *base,
+       return -EINVAL;
+ 
+    struct venus_timeline *timeline = &ctx->timelines[ring_idx];
++
++   pthread_mutex_lock(&venus_fence_mutex);
+    struct venus_fence *fence = venus_context_alloc_fence(ctx);
+-   if (!fence)
++   if (!fence) {
++      pthread_mutex_unlock(&venus_fence_mutex);
+       return -ENOMEM;
+-
++   }
++   const uint32_t seqno = timeline->next_seqno++;
+    fence->flags = flags;
+-   fence->seqno = timeline->next_seqno++;
++   fence->seqno = seqno;
+    fence->fence_id = fence_id;
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
+    list_addtail(&fence->head, &timeline->fences);
+    ctx->timeline_busy_mask |= 1ull << ring_idx;
++   pthread_mutex_unlock(&venus_fence_mutex);
+ 
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
+-
+-   if (vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, fence_id))
++   /* vkr hands this number back to retire_fence, which compares it with the
++    * seqno of the queued fences: it must be the seqno, not the fence_id, or
++    * one signaled fence retires later ones that are still pending. The fence
++    * may be retired and reused before this returns.
++    */
++   if (vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, seqno))
+       return 0;
+ 
+    /* recover timeline fences and busy_mask on submit_fence request failure */
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_lock(&ctx->timeline_mutex);
+-
++   pthread_mutex_lock(&venus_fence_mutex);
+    list_del(&fence->head);
+    ctx->timeline_busy_mask = old_busy_mask;
+-
+-   //if (venus_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+-   //   mtx_unlock(&ctx->timeline_mutex);
+-
+    venus_context_free_fence(ctx, fence);
+-   //fprintf(stderr, "%s: failed to submit fence\n", __func__);
++   pthread_mutex_unlock(&venus_fence_mutex);
+    return -1;
+ }
+ 
+@@ -324,12 +323,14 @@ venus_lookup_context(uint32_t ctx_id)
+ {
+    struct venus_context *ctx = NULL;
+ 
++   pthread_mutex_lock(&venus_fence_mutex);
+    list_for_each_entry (struct venus_context, iter, &contexts, head) {
+       if (iter->base.ctx_id == ctx_id) {
+          ctx = iter;
+          break;
+       }
+    }
++   pthread_mutex_unlock(&venus_fence_mutex);
+ 
+    return ctx;
+ }
+@@ -337,13 +338,17 @@ venus_lookup_context(uint32_t ctx_id)
+ static void
+ venus_add_context(struct venus_context *ctx)
+ {
++   pthread_mutex_lock(&venus_fence_mutex);
+    list_addtail(&ctx->head, &contexts);
++   pthread_mutex_unlock(&venus_fence_mutex);
+ }
+ 
+ static void
+ venus_remove_context(struct venus_context *ctx)
+ {
++   pthread_mutex_lock(&venus_fence_mutex);
+    list_del(&ctx->head);
++   pthread_mutex_unlock(&venus_fence_mutex);
+ }
+ 
+ static void
+@@ -353,8 +358,13 @@ venus_context_destroy(struct virgl_context *base)
+ 
+    vkr_renderer_destroy_context(base->ctx_id);
+ 
++   /* the queue threads are gone: nothing else touches the fences now */
+    list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head)
+       free(fence);
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->timelines); i++) {
++      list_for_each_entry_safe (struct venus_fence, fence, &ctx->timelines[i].fences, head)
++         free(fence);
++   }
+    venus_context_resource_table_fini(ctx);
+ 
+    venus_remove_context(ctx);
+@@ -430,6 +440,7 @@ venus_state_cb_retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_i
+    struct venus_context *ctx = venus_lookup_context(ctx_id);
+    assert(ctx);
+ 
++   /* the seqno given to vkr_renderer_submit_fence */
+    const uint32_t seqno = (uint32_t)fence_id;
+    venus_context_retire_fences_internal(ctx, ring_idx, seqno);
+ }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -10,6 +10,7 @@
 #
 # Run kwin-zink-test.sh with RUNS=none first (Mesa 26.3.2, glmark2).
 # Use, on the serial console: bash plasma-session-test.sh [software] [zink]
+#      SOAK=720 ... also opens and closes apps for that many seconds
 # Needs scanout-grab.py as /tmp/grab.py.
 grep -q rd.live.image /proc/cmdline || { echo "not a live guest; refusing"; exit 1; }
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
@@ -46,6 +47,42 @@ measure() { # label, seconds or a command: display flushes and CPU while it runs
 
 grab() { # name
     sudo python3 /tmp/grab.py "/tmp/$1.png" && sudo chmod a+r "/tmp/$1.png"
+}
+
+rss() { awk '/^VmRSS/ {printf "%d", $2 / 1024}' "/proc/$1/status" 2>/dev/null; }
+
+status() { # one line: what the guest side looks like now
+    local k s
+    k=$(pgrep -x kwin_wayland | head -1); s=$(pgrep -x plasmashell | head -1)
+    echo "-- soak $((SECONDS - T0)) s, $1: KWin $k $(rss "$k") MB, plasmashell $s $(rss "$s") MB," \
+        "guest free $(awk '/^MemAvailable/ {printf "%d", $2 / 1024}' /proc/meminfo) MB${2:+, $2}"
+}
+
+soak() { # seconds, KEY=VALUE...: open, load and close apps over and over
+    local end n=0 pids a fps sig T0=$SECONDS
+    end=$((SECONDS + $1))
+    shift
+    status "start"
+    while [ $SECONDS -lt $end ]; do
+        n=$((n + 1)); pids=""
+        for a in konsole dolphin kwrite; do
+            command -v $a >/dev/null || continue
+            env "$@" QT_QPA_PLATFORM=wayland $a >/dev/null 2>&1 &
+            pids="$pids $!"
+        done
+        sleep 8
+        fps=$(env "$@" timeout 40 glmark2-es2-wayland --swap-mode immediate -b texture:duration=5 -b desktop:duration=5 2>&1 |
+            grep -oE 'FPS: [0-9]+' | tr '\n' ' ')
+        # Every third round the apps die without cleaning up (SIGKILL)
+        sig=TERM; [ $((n % 3)) = 0 ] && sig=KILL
+        kill -$sig $pids 2>/dev/null
+        wait $pids 2>/dev/null
+        sleep 4
+        status "round $n (SIG$sig)" "glmark2 $fps"
+    done
+    sleep 60
+    status "after 60 s idle"
+    echo "-- guest kernel, GPU lines: $(sudo dmesg | grep -iE 'virtio.?gpu|drm' | grep -iE 'error|fail|timed? ?out|response' | sort | uniq -c | tail -5)"
 }
 
 session() { # label, KEY=VALUE...
@@ -100,6 +137,11 @@ session() { # label, KEY=VALUE...
         >/tmp/glmark-$label.txt 2>&1
     grep '^-- glmark2' /tmp/glmark-$label.txt; cat /tmp/grab-$label.txt
     grep -E 'GL_RENDERER|\] |Score|rror|Surface Size' /tmp/glmark-$label.txt | head -20
+    if [ "${SOAK:-0}" -gt 0 ]; then
+        pkill -x konsole; sleep 2
+        soak "$SOAK" "$@"
+        grab "$label-after"
+    fi
     echo "-- KWin still pid $(pgrep -x kwin_wayland | tr '\n' ' ')(was $k); restarts: $(systemctl --user show -p NRestarts --value $UNIT)"
     echo "-- KWin journal, filtered:"
     journalctl --user -b --since "$since" --no-pager -o cat _COMM=kwin_wayland |

@@ -113,7 +113,29 @@ inner() { # runs inside dbus-run-session
     local G=$!
     sleep 12
     WAYLAND_DISPLAY=$W timeout 30 spectacle -b -n -f -o "/tmp/shot2-$label.png" >/dev/null 2>&1
-    wait $G
+    # glmark2 runs under timeout 120; if it is still alive after that, it is
+    # stuck where signals do not reach (a kernel wait): show where, then go on.
+    local waited=0
+    while kill -0 $G 2>/dev/null && [ $waited -lt 150 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if kill -0 $G 2>/dev/null; then
+        echo "-- glmark2 still running after ${waited} s; process states:"
+        ps -eo pid,stat,wchan:32,etime,time,comm | grep -E 'PID|glmark|kwin|spectacle|konsole'
+        for p in $(pgrep -f 'glmark2-es2-wayland|kwin_wayland'); do
+            echo "-- kernel stack of $p ($(cat /proc/$p/comm 2>/dev/null)):"
+            sudo cat /proc/$p/stack 2>&1 | head -20
+            for t in /proc/$p/task/*; do
+                [ "$(cat $t/wchan 2>/dev/null)" = 0 ] && continue
+                echo "   thread ${t##*/} $(cat $t/comm 2>/dev/null): $(cat $t/wchan 2>/dev/null)"
+            done
+        done
+        echo "-- dmesg, last 30 lines:"
+        sudo dmesg | tail -30
+    else
+        wait $G
+    fi
     f1=$(frames "$label"); c1=$(cpu_ticks $K); t1=$(date +%s.%N)
     f0=${f0:-0} f1=${f1:-0} c0=${c0:-0} c1=${c1:-0}
     grep -E 'GL_RENDERER|GL_VERSION|\] |Score|rror' "/tmp/glmark-$label.txt" | head -20

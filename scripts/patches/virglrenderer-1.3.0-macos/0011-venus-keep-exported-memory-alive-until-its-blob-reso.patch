@@ -1,0 +1,344 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hypervisor build <build@localhost>
+Date: Tue, 22 Dec 2026 13:35:31 +1030
+Subject: [PATCH 11/12] venus: keep exported memory alive until its blob
+ resource is destroyed on macOS
+
+A blob exported from device memory pointed at the driver's vkMapMemory
+mapping, and its Metal heap was registered under that pointer until
+vkFreeMemory. When the exporter freed the memory while the guest still held
+the blob (a dma-buf), the mapping was gone and the heap forgotten: an import
+in another context failed, and the resource kept a dangling map_ptr.
+
+The blob now gets its own mapping of the memory (mach_vm_remap, sharing the
+pages) and the heap is retained. Both are released when the memory is
+released and the resource destroyed, whichever comes last.
+---
+ src/venus/vkr_device_memory.c | 177 ++++++++++++++++++++++++++--------
+ src/venus/vkr_device_memory.h |   2 +-
+ src/virgl_resource.c          |  10 ++
+ src/virgl_resource.h          |   6 ++
+ 4 files changed, 154 insertions(+), 41 deletions(-)
+
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index ac5f9cc..b7c904a 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -11,6 +11,10 @@
+ #include "vkr_physical_device.h"
+ 
+ #ifdef __APPLE__
++#include <dlfcn.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++
+ #include "util/hash_table.h"
+ #include "virgl_resource.h"
+ 
+@@ -24,15 +28,40 @@
+  * process. The lock is held from lookup until the import has retained the
+  * heap, so the exporter cannot free it in between.
+  */
++/*
++ * The mapping given to the guest and the heap outlive the VkDeviceMemory when
++ * the guest still holds the blob (a dma-buf can outlive the allocation that
++ * was exported): the blob gets its own mapping of the memory (mach_vm_remap,
++ * sharing the pages, so it stays valid after the driver unmaps and frees),
++ * and the heap is retained. An export is released when the memory has been
++ * released and its resource destroyed, whichever comes last.
++ */
++struct vkr_apple_export {
++   void *map;
++   mach_vm_size_t map_size;
++   void *heap; /* retained, or NULL */
++   bool memory_alive;
++   bool resource_alive;
++};
++
+ static mtx_t vkr_apple_heaps_mutex;
+-static struct hash_table *vkr_apple_heaps;
++static struct hash_table *vkr_apple_heaps; /* map pointer -> struct vkr_apple_export */
+ static once_flag vkr_apple_heaps_once = ONCE_FLAG_INIT;
++static const void *(*vkr_apple_cf_retain)(const void *);
++static void (*vkr_apple_cf_release)(const void *);
++
++static void vkr_apple_map_released(uint64_t map_ptr);
+ 
+ static void
+ vkr_apple_heaps_init(void)
+ {
+    mtx_init(&vkr_apple_heaps_mutex, mtx_plain);
+    vkr_apple_heaps = _mesa_pointer_hash_table_create(NULL);
++   /* Metal objects are retained through CoreFoundation, which the host
++    * process has loaded (virglrenderer does not link it). */
++   *(void **)&vkr_apple_cf_retain = dlsym(RTLD_DEFAULT, "CFRetain");
++   *(void **)&vkr_apple_cf_release = dlsym(RTLD_DEFAULT, "CFRelease");
++   virgl_resource_apple_map_released = vkr_apple_map_released;
+ }
+ 
+ static void
+@@ -42,45 +71,122 @@ vkr_apple_heaps_lock(void)
+    mtx_lock(&vkr_apple_heaps_mutex);
+ }
+ 
++/* Called with vkr_apple_heaps_mutex held. */
+ static void
+-vkr_apple_register_export(struct vkr_device_memory *mem, void *ptr)
++vkr_apple_export_free(struct hash_entry *entry)
+ {
+-   if (!mem->device->apple_get_metal_handle)
+-      return;
+-   const struct vkr_apple_memory_get_metal_handle_info info = {
+-      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT,
+-      .memory = mem->base.handle.device_memory,
+-      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
+-   };
++   struct vkr_apple_export *exp = entry->data;
++   _mesa_hash_table_remove(vkr_apple_heaps, entry);
++   mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)exp->map, exp->map_size);
++   if (exp->heap)
++      vkr_apple_cf_release(exp->heap);
++   free(exp);
++}
++
++/*
++ * Maps the memory for a blob: a mapping of our own, registered with the
++ * memory's retained Metal heap. Returns NULL on failure.
++ */
++static void *
++vkr_apple_export_map(struct vkr_device_memory *mem)
++{
++   struct vkr_device *dev = mem->device;
++   VkDevice device = dev->base.handle.device;
++   VkDeviceMemory memory = mem->base.handle.device_memory;
++
++   vkr_apple_heaps_lock();
++   mtx_unlock(&vkr_apple_heaps_mutex);
++
++   void *driver_map;
++   if (dev->proc_table.MapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &driver_map) !=
++       VK_SUCCESS) {
++      vkr_log("vkMapMemory failed");
++      return NULL;
++   }
++   mach_vm_address_t map = 0;
++   const mach_vm_size_t map_size = mach_vm_round_page(mem->allocation_size);
++   vm_prot_t cur_prot, max_prot;
++   kern_return_t kr = mach_vm_remap(mach_task_self(), &map, map_size, 0, VM_FLAGS_ANYWHERE,
++                                    mach_task_self(), (mach_vm_address_t)driver_map, false,
++                                    &cur_prot, &max_prot, VM_INHERIT_NONE);
++   dev->proc_table.UnmapMemory(device, memory);
++   if (kr != KERN_SUCCESS) {
++      vkr_log("mach_vm_remap of exported memory failed: %d", kr);
++      return NULL;
++   }
++
+    void *heap = NULL;
+-   vkr_apple_get_memory_metal_handle_fn get_handle =
+-      (vkr_apple_get_memory_metal_handle_fn)mem->device->apple_get_metal_handle;
+-   if (get_handle(mem->device->base.handle.device, &info, &heap) != VK_SUCCESS || !heap) {
+-      vkr_log("mem has no Metal heap to share");
+-      return;
++   if (dev->apple_get_metal_handle && vkr_apple_cf_retain && vkr_apple_cf_release) {
++      const struct vkr_apple_memory_get_metal_handle_info info = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT,
++         .memory = memory,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
++      };
++      vkr_apple_get_memory_metal_handle_fn get_handle =
++         (vkr_apple_get_memory_metal_handle_fn)dev->apple_get_metal_handle;
++      if (get_handle(device, &info, &heap) != VK_SUCCESS || !heap) {
++         vkr_log("mem has no Metal heap to share");
++         heap = NULL;
++      } else {
++         vkr_apple_cf_retain(heap);
++      }
++   }
++
++   struct vkr_apple_export *exp = calloc(1, sizeof(*exp));
++   if (!exp) {
++      mach_vm_deallocate(mach_task_self(), map, map_size);
++      if (heap)
++         vkr_apple_cf_release(heap);
++      return NULL;
+    }
++   *exp = (struct vkr_apple_export){
++      .map = (void *)(uintptr_t)map,
++      .map_size = map_size,
++      .heap = heap,
++      .memory_alive = true,
++      .resource_alive = true,
++   };
+    vkr_apple_heaps_lock();
+-   if (vkr_apple_heaps)
+-      _mesa_hash_table_insert(vkr_apple_heaps, ptr, heap);
++   _mesa_hash_table_insert(vkr_apple_heaps, exp->map, exp);
+    mtx_unlock(&vkr_apple_heaps_mutex);
+-   mem->apple_map_ptr = ptr;
++   mem->apple_map_ptr = exp->map;
++   return exp->map;
+ }
+ 
++/* The exporting memory is being released (vkFreeMemory or device teardown). */
+ static void
+-vkr_apple_unregister_export(struct vkr_device_memory *mem)
++vkr_apple_export_memory_released(struct vkr_device_memory *mem)
+ {
+    if (!mem->apple_map_ptr)
+       return;
+    vkr_apple_heaps_lock();
+-   if (vkr_apple_heaps) {
+-      struct hash_entry *entry = _mesa_hash_table_search(vkr_apple_heaps, mem->apple_map_ptr);
+-      if (entry)
+-         _mesa_hash_table_remove(vkr_apple_heaps, entry);
++   struct hash_entry *entry = _mesa_hash_table_search(vkr_apple_heaps, mem->apple_map_ptr);
++   if (entry) {
++      struct vkr_apple_export *exp = entry->data;
++      exp->memory_alive = false;
++      if (!exp->resource_alive)
++         vkr_apple_export_free(entry);
+    }
+    mtx_unlock(&vkr_apple_heaps_mutex);
+    mem->apple_map_ptr = NULL;
+ }
+ 
++/* A resource pointing at map_ptr was destroyed (virgl_resource_destroy_func). */
++static void
++vkr_apple_map_released(uint64_t map_ptr)
++{
++   vkr_apple_heaps_lock();
++   struct hash_entry *entry =
++      _mesa_hash_table_search(vkr_apple_heaps, (void *)(uintptr_t)map_ptr);
++   if (entry) {
++      struct vkr_apple_export *exp = entry->data;
++      exp->resource_alive = false;
++      if (!exp->memory_alive)
++         vkr_apple_export_free(entry);
++   }
++   mtx_unlock(&vkr_apple_heaps_mutex);
++}
++
+ /* Returns the heap with vkr_apple_heaps_mutex held, or NULL unlocked. */
+ static void *
+ vkr_apple_lock_heap_for_resource(uint32_t res_id)
+@@ -90,13 +196,13 @@ vkr_apple_lock_heap_for_resource(uint32_t res_id)
+       return NULL;
+    vkr_apple_heaps_lock();
+    struct hash_entry *entry =
+-      vkr_apple_heaps ? _mesa_hash_table_search(vkr_apple_heaps, (void *)(uintptr_t)vres->map_ptr)
+-                      : NULL;
+-   if (!entry) {
++      _mesa_hash_table_search(vkr_apple_heaps, (void *)(uintptr_t)vres->map_ptr);
++   struct vkr_apple_export *exp = entry ? entry->data : NULL;
++   if (!exp || !exp->heap) {
+       mtx_unlock(&vkr_apple_heaps_mutex);
+       return NULL;
+    }
+-   return entry->data;
++   return exp->heap;
+ }
+ #endif
+ 
+@@ -520,13 +626,6 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+    if (!mem)
+       return;
+ 
+-#ifdef __APPLE__
+-   if (mem->exported) {
+-      vkr_apple_unregister_export(mem);
+-      mem->device->proc_table.UnmapMemory(mem->device->base.handle.device, mem->base.handle.device_memory);
+-   }
+-#endif
+-
+    vkr_device_memory_release(mem);
+    vkr_device_memory_destroy_and_remove(dispatch->data, args);
+ }
+@@ -637,6 +736,9 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++#ifdef __APPLE__
++   vkr_apple_export_memory_released(mem);
++#endif
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+@@ -707,20 +809,15 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       vulkan_info.memory_type_index = mem->memory_type_index;
+    } else {
+ #ifdef __APPLE__
+-      void *ptr;
+-      if (mem->device->proc_table.MapMemory(mem->device->base.handle.device, mem->base.handle.device_memory,
+-                      0, mem->allocation_size, 0, &ptr) != VK_SUCCESS) {
+-         vkr_log("vkMapMemory failed");
++      void *ptr = vkr_apple_export_map(mem);
++      if (!ptr)
+          return false;
+-      }
+ 
+       fd_type = VIRGL_RESOURCE_OPAQUE_HANDLE;
+       handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+       vulkan_info.allocation_size = mem->allocation_size;
+       vulkan_info.memory_type_index = mem->memory_type_index;
+ 
+-      if (!mem->exported)
+-         vkr_apple_register_export(mem, ptr);
+       mem->exported = true;
+ 
+       *out_blob = (struct virgl_context_blob){
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 62d6ffc..67c0738 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -32,7 +32,7 @@ struct vkr_device_memory {
+    bool exported;
+ 
+ #ifdef __APPLE__
+-   /* mapping given to the guest as the blob, while registered (vkr_device_memory.c) */
++   /* this memory's blob mapping (struct vkr_apple_export), until released */
+    void *apple_map_ptr;
+ #endif
+ };
+diff --git a/src/virgl_resource.c b/src/virgl_resource.c
+index 7811471..8f31661 100644
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -39,11 +39,21 @@
+ static struct util_hash_table *virgl_resource_table;
+ static struct virgl_resource_pipe_callbacks pipe_callbacks;
+ 
++#ifdef __APPLE__
++void (*virgl_resource_apple_map_released)(uint64_t map_ptr);
++#endif
++
+ static void
+ virgl_resource_destroy_func(void *val)
+ {
+    struct virgl_resource *res = (struct virgl_resource *)val;
+ 
++#ifdef __APPLE__
++   if (res->fd_type == VIRGL_RESOURCE_OPAQUE_HANDLE && res->map_ptr &&
++       virgl_resource_apple_map_released)
++      virgl_resource_apple_map_released(res->map_ptr);
++#endif
++
+    if (res->pipe_resource)
+       pipe_callbacks.unref(res->pipe_resource, pipe_callbacks.data);
+    if ((res->fd_type != VIRGL_RESOURCE_FD_INVALID) &&
+diff --git a/src/virgl_resource.h b/src/virgl_resource.h
+index 3ffbcc7..c40f076 100644
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -111,6 +111,12 @@ struct virgl_resource {
+    void *private_data;
+ };
+ 
++#ifdef __APPLE__
++/* Called when a VIRGL_RESOURCE_OPAQUE_HANDLE resource with a map_ptr is
++ * destroyed, so the context that exported the mapping can release it. */
++extern void (*virgl_resource_apple_map_released)(uint64_t map_ptr);
++#endif
++
+ struct virgl_resource_pipe_callbacks {
+    void *data;
+ 

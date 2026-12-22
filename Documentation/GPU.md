@@ -774,6 +774,58 @@ EXC_BREAKPOINT (SIGTRAP) in Virtualization.framework's VM XPC process,
 inside an XPC event handler. That is a framework assertion, not a crash
 in our code or in virglrenderer.
 
+### Runs 20–26: the export works, KWin still presents nothing
+
+Host stack: virglrenderer 1.3.0 with 0001–0012 (0010 from `experimental/`)
+and KosmicKrisp with the second version of the linear-render-target diff,
+run with `MESA_KK_EXPERIMENTAL=custom_border,linear_render_target`.
+`HYPERVISOR_GPU_EXPERIMENTAL=1 scripts/build-kosmickrisp.sh` builds this
+stack into separate folders.
+
+* **No Venus log reached stderr before.** The in-process Venus context
+  dropped every log message, so `VIRGL_LOG_LEVEL` had no effect on it.
+  Patch 0012 prints them.
+* **Why the export failed (run 20).** On export Zink re-creates the image
+  as LINEAR with usage 0x80097, which includes INPUT_ATTACHMENT. With the
+  first diff, KosmicKrisp refused every LINEAR query with that usage
+  (`VK_ERROR_FORMAT_NOT_SUPPORTED`).
+* **Run 21.** Allowing that usage reached a Metal assertion: KosmicKrisp
+  makes images with INPUT_ATTACHMENT usage 2D-array textures, and Metal
+  has no linear array textures. Under the flag, the second diff keeps
+  linear images 2D. Reading such an image as an input attachment is not
+  supported. `scripts/host/kk-linear-render.c` clears a LINEAR colour
+  attachment with that usage and reads it back on the CPU. On the M5 it
+  passes with the second diff (0 of 65,536 pixels differ) and aborts at
+  bind without it.
+* **Run 22.** `zink-gbm-test.py` passes every check ("ZG done: 0 failed").
+  `gbm_bo_get_fd` gives a dma-buf with stride 1024 and modifier LINEAR.
+  EGL imports it, and a child process with its own Venus context imports
+  it and reads the right colour.
+* **Runs 23 and 24, KWin crash.** "cannot import res_id 33: no Metal heap
+  recorded". The exporting context freed its memory (vkFreeMemory) before
+  the importer looked the heap up, and the recorded mapping went with it.
+  Patch 0011 keeps an exported memory's mapping and heap alive until both
+  the memory and its blob resource are released.
+* **Runs 25 and 26.** KWin no longer crashes, and glmark2 `--validate`
+  runs (1,237 commands). KWin still presents 0 frames. In the timed
+  fullscreen glmark2 run, glmark2 waits in the kernel in
+  `drm_syncobj_timeline_wait` (a watchdog in `kwin-zink-test.sh` now
+  prints the kernel stacks). The KWin log has
+  `ZINK: vkCreateImage failed (VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT)`
+  three times, and the host logged the same three times: "linear image
+  layout mismatch: wanted offset 0 pitch 3328, host offset 0 pitch 3200".
+  An 800-pixel-wide BGRA buffer has 3,200-byte rows. 3,328 is 3,200
+  rounded up to 256, which matches the stride alignment Mesa's Vulkan WSI
+  uses for linear buffers it shares (not checked against the source in
+  this session). Patch 0010 drops the requested layout and checks the
+  host one, and KosmicKrisp always picks its own pitch, so KWin cannot
+  import these client buffers.
+
+Next step: let KosmicKrisp take an explicit row pitch for LINEAR images
+(Metal's `newTextureWithDescriptor:offset:bytesPerRow:` accepts any pitch
+that is a multiple of its linear alignment), and have 0010 pass the
+requested layout on. Not done yet.
+
 ### Not yet tested
 
 * **Composition onto the framework's display (card0).** Even with frames,
@@ -787,8 +839,8 @@ in our code or in virglrenderer.
 1. **Linear render targets in KosmicKrisp.** Make LINEAR colour attachments
    possible, with input attachments that do not use texture arrays for
    them. This is driver work in Mesa. A first experimental patch is described above
-   (runs 18 and 19). It gets client buffers into KWin, but the export
-   still fails and the guest stalls in a long fullscreen run.
+   (runs 18–26). With it, Zink's dma-buf export works, but KWin cannot
+   import client buffers whose row pitch differs from KosmicKrisp's own.
 2. **Optimal images behind the LINEAR modifier.** Every user of these
    buffers is a Venus context in the same host process with the same
    driver. The host could therefore back LINEAR-modifier images with

@@ -20,6 +20,12 @@
 # Use: HYPERVISOR_VIRGL_LIBRARY=build/third_party/prefix-kk13/lib/libvirglrenderer.dylib
 #      VK_DRIVER_FILES=build/third_party/prefix-kk/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
 #      MESA_KK_EXPERIMENTAL=custom_border   (Zink warns without custom border colours)
+#
+# HYPERVISOR_GPU_EXPERIMENTAL=1 builds the stack KWin on Zink needs (GPU.md,
+# runs 20-26) into separate folders (prefix-kk-exp, prefix-kk13-exp and
+# src/*-exp): KosmicKrisp with scripts/patches/mesa-26.3.2-kosmickrisp, and
+# virglrenderer with experimental/ patches merged into the series by number.
+# Run it with MESA_KK_EXPERIMENTAL=custom_border,linear_render_target.
 set -euo pipefail
 
 ROOT="${HYPERVISOR_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -28,6 +34,12 @@ SRC="$TP/src"
 PREFIX="$TP/prefix"          # MoltenVK variant (libepoxy comes from here)
 KK="$TP/prefix-kk"
 KK13="$TP/prefix-kk13"       # virglrenderer 1.3.0 + series
+EXP=""
+if [ "${HYPERVISOR_GPU_EXPERIMENTAL:-0}" = 1 ]; then
+    EXP="-exp"
+    KK="$TP/prefix-kk$EXP"
+    KK13="$TP/prefix-kk13$EXP"
+fi
 VENV="$TP/venv-kk"
 
 MESA_TAG="mesa-26.3.2"
@@ -62,14 +74,21 @@ export PATH="$VENV/bin:$LLVM_BIN:$PATH"
 
 step "KosmicKrisp ($MESA_TAG)"
 if [ ! -f "$KK/lib/libvulkan_kosmickrisp.dylib" ]; then
-    [ -d "$SRC/mesa-kk" ] || git clone -q --depth 1 --branch "$MESA_TAG" \
-        https://gitlab.freedesktop.org/mesa/mesa.git "$SRC/mesa-kk"
-    git -C "$SRC/mesa-kk" rev-parse HEAD
-    [ -d "$SRC/mesa-kk/build" ] || meson setup "$SRC/mesa-kk/build" "$SRC/mesa-kk" \
+    M="$SRC/mesa-kk$EXP"
+    if [ ! -d "$M" ]; then
+        git clone -q --depth 1 --branch "$MESA_TAG" https://gitlab.freedesktop.org/mesa/mesa.git "$M"
+        if [ -n "$EXP" ]; then
+            for d in "$ROOT"/scripts/patches/mesa-26.3.2-kosmickrisp/*.diff; do
+                git -C "$M" apply "$d"
+            done
+        fi
+    fi
+    git -C "$M" rev-parse HEAD
+    [ -d "$M/build" ] || meson setup "$M/build" "$M" \
         --prefix "$KK" --libdir lib --buildtype=release -Dplatforms=macos \
         -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled --prefer-static
-    ninja -C "$SRC/mesa-kk/build"
-    meson install -C "$SRC/mesa-kk/build"
+    ninja -C "$M/build"
+    meson install -C "$M/build"
 fi
 
 step "Vulkan headers and loader ($VULKAN_TAG)"
@@ -85,11 +104,16 @@ if [ ! -f "$KK/lib/libvulkan.1.dylib" ]; then
 fi
 
 step "virglrenderer $VIRGL_TAG with the macOS series, on the Vulkan loader"
-V="$SRC/virgl-mac13"
+V="$SRC/virgl-mac13$EXP"
 if [ ! -d "$V" ]; then
     git clone -q --branch "$VIRGL_TAG" https://gitlab.freedesktop.org/virgl/virglrenderer.git "$V"
     git -C "$V" checkout -q -b mac13
-    git -C "$V" -c user.name=build -c user.email=build@localhost am -q "$SERIES"/*.patch
+    # by patch number, experimental/ ones included when asked for
+    { ls "$SERIES"/*.patch; [ -z "$EXP" ] || ls "$SERIES"/experimental/*.patch; } |
+        awk -F/ '{ print $NF "\t" $0 }' | sort | cut -f2- |
+        while IFS= read -r p; do
+            git -C "$V" -c user.name=build -c user.email=build@localhost am -q "$p"
+        done
 fi
 git -C "$V" log --oneline -8
 if [ ! -f "$KK13/lib/libvirglrenderer.dylib" ]; then

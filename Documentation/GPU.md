@@ -43,7 +43,7 @@ Each stage is verified on the M5 before the next one starts.
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
-| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: with experimental patches, the real Plasma session of a live guest composites on the M5 and shows on the VM display: glmark2 2,422 against 149 in software (run 36, one run). OpenGL ES 2.0 / OpenGL 2.1 only. Not in the app or an installed VM yet; long-run stability and memory use are open |
+| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: with experimental patches, the real Plasma session of a live guest composites on the M5 and shows on the VM display: glmark2 2,422 against 149 in software (run 36), and it held up for 12 minutes of opening, loading and killing apps (run 38). OpenGL ES 2.0 / OpenGL 2.1 only. Costs up to 2 GB of host memory. Not in the app or an installed VM yet |
 
 ### Display path (decided in stage 2b)
 
@@ -1012,7 +1012,41 @@ import"). Same boot steps and scenes as the baseline, 1920×1200, 4 vCPU:
 * hvctl's memory peaked at 1,870 MB, far above the 408 MB of the nested test,
   and was still 1,332 MB seconds before the VM stopped. Whether it grows
   over a longer session is not measured.
-* The Zink session lasted under two minutes.
+* The Zink session lasted under two minutes. Runs 37 and 38 are longer.
+
+### Runs 37 and 38: 12 minutes of use
+
+`SOAK=720 plasma-session-test.sh zink`: every 22 to 29 s, open Konsole,
+Dolphin and KWrite, run glmark2 for 10 s, close the apps. Every third round
+kills them with SIGKILL.
+
+**Run 38** (screen kept on), 31 rounds, 10 of them with SIGKILL:
+
+* No crash of the VM, hvctl, KWin or plasmashell; no core dump and no GPU
+  error in the guest's kernel log. The guest powered off normally.
+* 53 to 59 display flushes per second during glmark2 in most rounds (lowest
+  40, in round 1). glmark2's desktop scene ran at 1,014 to 1,200 FPS in most
+  rounds, with single dips to 681 and 869 early on. The last rounds were as
+  fast as the first.
+* hvctl's memory did not grow over the 12 minutes: 1.8 to 1.98 GB (peak
+  1,976 MB), plus up to 0.37 GB listed as compressed. Nearly all of it is
+  there once the desktop is up. KWin stayed at 137 to 144 MB and plasmashell
+  shrank from 244 to 228 MB.
+* 1,050 blobs mapped and 1,050 unmapped, 51 contexts created and destroyed,
+  1,562,199 fences signalled.
+* The picture read from `card0` after the test shows an intact desktop.
+
+**Run 37** also survived its 31 rounds, but from about round 10 the screen
+was probably locked and off: nobody moves the mouse in this test, `card0`
+had no framebuffer at the end, and glmark2 became faster. So it only tests
+the display for about 4 minutes. hvctl's memory jumped once at that moment,
+from about 2.0 to 2.6 GB, and did not come back down until the guest shut
+down. The lock screen is the likely cause; it was not tested on its own.
+
+**Open: where the memory goes.** In run 37, `footprint` listed 1.5 of 1.9 GB
+as IOAccelerator (Metal) memory in about 6,800 regions. All blobs of run 36
+together were 0.76 GB. 1.3 GB was still held seconds before the VM stopped
+(run 38). The user of a 16 GB Mac pays this on top of the VM's own memory.
 
 ### Not yet tested
 
@@ -1020,7 +1054,8 @@ import"). Same boot steps and scenes as the baseline, 1920×1200, 4 vCPU:
   guest under hvctl, without a window.
 * **The cost of the copy to the framework's display (card0).** Frames are copied through the CPU, about 0.15 ms per
   1920×1200 frame (stage 3b).
-* **Stability.** No run went on for more than 12 minutes. Custom
+* **Stability over hours, video, games, suspend, and the lock screen.** The
+  longest test was 12 minutes. Custom
   border colours are an experimental option in KosmicKrisp.
 
 ### Ways forward

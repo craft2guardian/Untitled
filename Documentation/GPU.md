@@ -1147,8 +1147,12 @@ and a long page scrolling):
 "Late" is a gap over 25 ms in 10 to 12 s. KWin used 6 to 14% of one core.
 Firefox used 0.6 to 0.9 of a core, so it draws mostly on the CPU. mpv dropped
 3 to 8 frames in some runs. What the app's view then shows on the Mac's own
-screen was not measured, nor was the first use after setup, when shaders are
-compiled.
+screen was not measured.
+
+With Mesa's shader cache deleted before the boot (hvctl, 3416×1754), window
+moves gave 60.2/s and Firefox scrolling 60.2, 60.0 and 59.7/s, with 0, 1 and 5
+late frames. An earlier run gave 15.3/s for scrolling while the screen locker
+was running; the script now marks such results as invalid.
 
 ### Not yet tested
 

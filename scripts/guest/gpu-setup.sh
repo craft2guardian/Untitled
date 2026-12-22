@@ -33,16 +33,18 @@ write_helper() {
 # outputs and has negotiated CONTEXT_INIT (bit 4). With "apply", also gets the
 # session ready to use it. Installed by gpu-setup.sh.
 find_node() {
-    local node device features
+    local node device virtio features
     for node in /sys/class/drm/renderD*; do
-        [ -e "$node/device/features" ] || continue
-        device=$(readlink -f "$node/device")
-        [ "$(cat "$device/device")" = 0x0010 ] || continue
-        features=$(cat "$device/features")
-        [ "${features:4:1}" = 1 ] || continue
-        ls -d "$device"/drm/card*/card*-* >/dev/null 2>&1 && continue
-        echo "/dev/dri/$(basename "$node")"
-        return 0
+        # The PCI device; its virtio device, with the feature bits, is below it.
+        device=$(readlink -f "$node/device") || continue
+        for virtio in "$device"/virtio*; do
+            [ "$(cat "$virtio/device" 2>/dev/null)" = 0x0010 ] || continue
+            features=$(cat "$virtio/features")
+            [ "${features:4:1}" = 1 ] || continue
+            ls -d "$device"/drm/card*/card*-* >/dev/null 2>&1 && continue
+            echo "/dev/dri/$(basename "$node")"
+            return 0
+        done
     done
     return 1
 }

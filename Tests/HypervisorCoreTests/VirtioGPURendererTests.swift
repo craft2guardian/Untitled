@@ -285,21 +285,33 @@ final class VirtioGPURendererTests: XCTestCase {
         XCTAssertEqual(map(1, offset: 0), .okMapInfo)
     }
 
-    func testContextIsDestroyedAfterItsBlobsAreUnmapped() {
+    /// A compositor may still use a client's buffer when the client is gone.
+    func testBlobsOfADestroyedContextStayMapped() {
+        XCTAssertEqual(createContext(1), .okNoData)
+        XCTAssertEqual(createHostBlob(1, size: page), .okNoData)
+        XCTAssertEqual(createHostBlob(2, size: page), .okNoData)
+        XCTAssertEqual(map(1, offset: 0), .okMapInfo)
+        XCTAssertEqual(send(request(.ctxDestroy, context: 1)), .okNoData)
+        XCTAssertEqual(renderer.log.last, "destroy 1")
+        XCTAssertNotNil(region.mapped[0], "only the guest takes it out")
+        XCTAssertEqual(map(2, offset: page), .errUnspecified, "its memory may be gone")
+
+        let unmap = request(.resourceUnmapBlob) { w in w.u32(1); w.u32(0) }
+        XCTAssertEqual(send(unmap), .okNoData)
+        XCTAssertTrue(region.mapped.isEmpty)
+        XCTAssertEqual(send(unmap), .errInvalidParameter, "already unmapped")
+        XCTAssertEqual(unref(1), .okNoData)
+        XCTAssertEqual(renderer.log.last, "unref 1")
+    }
+
+    func testReleasingAMappedBlobOfADestroyedContext() {
         XCTAssertEqual(createContext(1), .okNoData)
         XCTAssertEqual(createHostBlob(1, size: page), .okNoData)
         XCTAssertEqual(map(1, offset: 0), .okMapInfo)
-        region.completeAtOnce = false
         XCTAssertEqual(send(request(.ctxDestroy, context: 1)), .okNoData)
-        XCTAssertFalse(renderer.log.contains("destroy 1"), "its memory is still mapped")
-        region.completeNext()
-        XCTAssertEqual(renderer.log.last, "destroy 1")
-        XCTAssertTrue(region.mapped.isEmpty)
-        XCTAssertEqual(map(1, offset: 0), .errUnspecified, "its context, and memory, are gone")
-        region.completeAtOnce = true
-        XCTAssertEqual(send(request(.resourceUnmapBlob) { w in w.u32(1); w.u32(0) }), .okNoData,
-                       "the guest unmaps after destroying the context")
         XCTAssertEqual(unref(1), .okNoData)
+        XCTAssertTrue(region.mapped.isEmpty)
+        XCTAssertEqual(renderer.log.last, "unref 1")
     }
 
     func testResetReleasesEverythingInOrder() {

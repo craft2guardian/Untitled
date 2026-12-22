@@ -111,7 +111,13 @@ session() { # label, KEY=VALUE...
 for r in ${*:-software zink}; do
     case $r in
     software) session software KWIN_RENDER_NODES=/dev/dri/renderD128 LIBGL_ALWAYS_SOFTWARE=1 ;;
-    zink) session zink KWIN_RENDER_NODES=/dev/dri/renderD129 MESA_LOADER_DRIVER_OVERRIDE=zink VK_DRIVER_FILES=$VENUS_ICD ;;
+    zink)
+        # MESA_LOADER_DRIVER_OVERRIDE also turns KWin's software device
+        # (/dev/udmabuf) into Zink on lavapipe. KWin then takes it for a real
+        # GPU and prefers it, because it is the device it pairs with card0
+        # (run 35). Without it, only our GPU is left to render on.
+        sudo rm -f /dev/udmabuf
+        session zink KWIN_RENDER_NODES=/dev/dri/renderD129 MESA_LOADER_DRIVER_OVERRIDE=zink VK_DRIVER_FILES=$VENUS_ICD ;;
     esac
 done
 for f in ${SHOTS:-zink-desktop zink-konsole zink-glmark}; do

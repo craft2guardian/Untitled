@@ -1,9 +1,9 @@
 import Foundation
 
 /// Host memory a blob is mapped from: anonymous pages (`HostPages`) or
-/// memory a renderer owns (Vulkan memory mapped by virglrenderer). Must stay
-/// valid while the guest can reach it: the model releases a renderer blob
-/// only once its unmap has finished.
+/// memory a renderer made (Vulkan memory mapped by virglrenderer). Must stay
+/// valid as long as the object lives: the model holds it until the unmap has
+/// finished, which can be after the renderer destroyed the blob's context.
 public protocol HostMemory: AnyObject {
     var base: UnsafeMutableRawPointer { get }
     var size: Int { get }
@@ -11,8 +11,8 @@ public protocol HostMemory: AnyObject {
 
 extension HostPages: HostMemory {}
 
-/// Memory owned by a renderer resource, valid until the resource is
-/// released.
+/// Memory at an address the renderer vouches for: it must stay valid for the
+/// life of this object.
 public final class RendererMemory: HostMemory {
     public let base: UnsafeMutableRawPointer
     public let size: Int
@@ -55,6 +55,8 @@ public protocol Renderer3D: AnyObject {
     func createBlob(resource: UInt32, context: UInt32, memoryType: UInt32, flags: UInt32,
                     blobID: UInt64, size: UInt64, backing: [GuestMemorySpan]) -> Bool
     /// Host memory to map for a mappable blob, and its `VIRTIO_GPU_MAP_CACHE_*`.
+    /// The memory must outlive the blob's context: the guest can still use a
+    /// blob, through a dma-buf for example, when its context is gone.
     func mapping(of resource: UInt32, size: UInt64) -> (memory: HostMemory, cache: UInt32)?
     /// Called only once the blob's memory is no longer mapped into the guest.
     func unref(resource: UInt32)

@@ -147,11 +147,40 @@ final class VirglRenderer: Renderer3D {
         var info: UInt32 = 0
         // VIRGL_RENDERER_MAP_CACHE_CACHED when the renderer does not say.
         let cache = hv_virgl_map_info(resource, &info) == 0 ? info & 0x0f : 1
-        return (RendererMemory(base: base, size: Int(size)), cache)
+        // The guest may use the mapping after virglrenderer has freed the
+        // memory behind `base` (its context was destroyed), so map an alias.
+        guard let alias = AliasedMemory(of: base, size: Int(size)) else {
+            log?.note("cannot alias \(size) bytes of blob \(resource)")
+            return nil
+        }
+        return (alias, cache)
     }
 
     func unref(resource: UInt32) {
         hv_virgl_unref(resource)
         if let backing = guestBacking.removeValue(forKey: resource) { backing.iovecs.deallocate() }
     }
+}
+
+/// A second mapping of the same pages (`mach_vm_remap`, shared, not copied).
+/// It keeps them alive when the original mapping is unmapped, and is removed
+/// with this object.
+final class AliasedMemory: HostMemory {
+    let base: UnsafeMutableRawPointer
+    let size: Int
+
+    /// `source` must be page aligned.
+    init?(of source: UnsafeMutableRawPointer, size: Int) {
+        guard size > 0, UInt(bitPattern: source) % UInt(getpagesize()) == 0 else { return nil }
+        var address: mach_vm_address_t = 0
+        var current: vm_prot_t = 0, maximum: vm_prot_t = 0
+        let result = mach_vm_remap(mach_task_self_, &address, mach_vm_size_t(size), 0, VM_FLAGS_ANYWHERE,
+                                   mach_task_self_, mach_vm_address_t(UInt(bitPattern: source)), 0,
+                                   &current, &maximum, VM_INHERIT_NONE)
+        guard result == KERN_SUCCESS, let base = UnsafeMutableRawPointer(bitPattern: UInt(address)) else { return nil }
+        self.base = base
+        self.size = size
+    }
+
+    deinit { mach_vm_deallocate(mach_task_self_, mach_vm_address_t(UInt(bitPattern: base)), mach_vm_size_t(size)) }
 }

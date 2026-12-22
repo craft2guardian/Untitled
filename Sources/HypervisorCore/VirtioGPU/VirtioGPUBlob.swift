@@ -253,7 +253,8 @@ extension VirtioGPU2D {
             memory = pages
             cache = Self.mapCacheCached
         } else {
-            // The memory of a destroyed context may be gone.
+            // Once the context is destroyed, the renderer may have freed the
+            // memory. (A blob mapped before that keeps its memory.)
             guard rendererContexts[blob.context] != nil,
                   let mapping = renderer?.mapping(of: id, size: blob.size),
                   mapping.memory.size == Int(blob.size),
@@ -295,12 +296,7 @@ extension VirtioGPU2D {
         guard let blob = blobs[id], blob.isHostBlob else {
             return reply(response(.errInvalidResourceID, to: header))
         }
-        guard blob.mappedOffset != nil else {
-            // The guest destroys a context before it unmaps the context's
-            // blobs; destroyContext has already taken them out of the region.
-            let contextGone = blob.inRenderer && rendererContexts[blob.context] == nil
-            return reply(response(contextGone ? .okNoData : .errInvalidParameter, to: header))
-        }
+        guard blob.mappedOffset != nil else { return reply(response(.errInvalidParameter, to: header)) }
         enqueueUnmap(blob, reason: "unmapped") { [weak self] ok in
             guard let self else { return }
             reply(self.response(ok ? .okNoData : .errUnspecified, to: header))
@@ -326,18 +322,16 @@ extension VirtioGPU2D {
         return .okNoData
     }
 
-    /// A renderer context is destroyed once the blobs it made are out of the
-    /// region: destroying it frees their memory.
+    /// The context's blobs stay mapped until the guest unmaps or releases
+    /// them. Another guest process (a compositor holding a client's dma-buf)
+    /// or the guest kernel may still use them, and a vCPU that touches a hole
+    /// in the region stops the whole VM. `HostMemory` keeps the pages alive.
     func destroyContext(_ header: GPUHeader) -> Response {
         let id = header.contextID
         guard contexts.removeValue(forKey: id) != nil else { return .errInvalidContextID }
         completeFences(context: id)
         if let rendererID = rendererContexts.removeValue(forKey: id) {
             rendererContextOwners[rendererID] = nil
-            for blob in blobs.values.sorted(by: { $0.id < $1.id })
-            where blob.inRenderer && blob.context == id && blob.mappedOffset != nil {
-                enqueueUnmap(blob, reason: "context destroyed")
-            }
             regionOps.append(.call { [weak self] in self?.renderer?.destroyContext(id: rendererID) })
             runRegionOps()
         }

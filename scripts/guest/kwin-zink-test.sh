@@ -88,7 +88,7 @@ inner() { # runs inside dbus-run-session
     fi
     echo "-- supportInformation"
     support_info
-    # KONSOLE_WAYLAND_DEBUG=1 logs Konsole's Wayland requests (its dma-buf buffers)
+    # KONSOLE_WAYLAND_DEBUG=1 logs Konsole's Wayland requests (its buffers)
     WAYLAND_DISPLAY=$W QT_QPA_PLATFORM=wayland env ${KONSOLE_WAYLAND_DEBUG:+WAYLAND_DEBUG=client} \
         konsole >"/tmp/konsole-$label.log" 2>&1 &
     sleep 8
@@ -151,8 +151,8 @@ inner() { # runs inside dbus-run-session
     echo "-- konsole log, Mesa and Venus lines:"
     grep -iE 'mesa|vn_|venus|zink|vk_|egl|error|fail' "/tmp/konsole-$label.log" | grep -v '^\[' | uniq -c | head -40
     if [ -n "${KONSOLE_WAYLAND_DEBUG:-}" ]; then
-        echo "-- konsole dma-buf requests (first 30):"
-        grep -E 'zwp_linux_buffer_params_v1.*(add|create)|wl_surface.*attach' "/tmp/konsole-$label.log" |
+        echo "-- konsole buffer requests (first 30; wl_shm_pool = shared memory, linux_buffer_params = dma-buf):"
+        grep -E 'zwp_linux_buffer_params_v1.*(add|create)|wl_shm_pool.*create_buffer|wl_surface.*attach' "/tmp/konsole-$label.log" |
             sed 's/^\[[^]]*\] *//' | head -30
     fi
     echo "-- glmark2 log, Mesa and Venus lines:"
@@ -200,6 +200,12 @@ run() { # label, then environment assignments
     env "$@" QT_LOGGING_RULES='kwin_*.debug=true' dbus-run-session -- bash "$0" inner "$label" 2>&1 |
         grep --line-buffered -v 'dbus-daemon\['
 }
+# NO_UDMABUF=1: without /dev/udmabuf KWin copies shared-memory windows instead
+# of importing them. Only for a throwaway live guest.
+if [ "${NO_UDMABUF:-0}" = 1 ]; then
+    sudo rm -f /dev/udmabuf
+    echo "-- /dev/udmabuf removed: $(ls /dev/udmabuf 2>&1)"
+fi
 for r in ${RUNS:-zink llvmpipe}; do
     case $r in
     zink) run zink KWIN_RENDER_NODES=/dev/dri/renderD129 MESA_LOADER_DRIVER_OVERRIDE=zink VK_DRIVER_FILES=$VENUS_ICD ;;

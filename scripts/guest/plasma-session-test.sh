@@ -1,0 +1,108 @@
+#!/bin/bash
+# Restarts the REAL Plasma session of a throwaway Fedora KDE live guest, once
+# in software and once with KWin and the apps on Zink over our GPU, and
+# measures each (Documentation/GPU.md, stage 5). It writes user config and
+# restarts the display manager: only for a live guest, never an installed VM.
+#
+# KWin renders on renderD129 (ours, no outputs) and shows on card0 (the
+# framework's display). It has no GPU path between them, so it reads each
+# frame back and copies it into a card0 buffer.
+#
+# Run kwin-zink-test.sh with RUNS=none first (Mesa 26.3.2, glmark2).
+# Use, on the serial console: bash plasma-session-test.sh [software] [zink]
+# Needs scanout-grab.py as /tmp/grab.py.
+grep -q rd.live.image /proc/cmdline || { echo "not a live guest; refusing"; exit 1; }
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+VENUS_ICD=/usr/share/vulkan/icd.d/virtio_icd.aarch64.json
+TR=/sys/kernel/tracing
+UNIT=plasma-kwin_wayland.service
+
+ticks() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null; }
+
+flush_start() { # count RESOURCE_FLUSH (0x104): frames handed to the display
+    sudo sh -c "echo 0 > $TR/tracing_on; echo > $TR/trace; echo 8192 > $TR/buffer_size_kb
+        echo 'type == 0x104' > $TR/events/virtio_gpu/virtio_gpu_cmd_queue/filter
+        echo 1 > $TR/events/virtio_gpu/virtio_gpu_cmd_queue/enable; echo 1 > $TR/tracing_on"
+}
+flush_stop() {
+    sudo sh -c "echo 0 > $TR/tracing_on; echo 0 > $TR/events/virtio_gpu/virtio_gpu_cmd_queue/enable
+        cat $TR/per_cpu/cpu*/stats" | awk '/^entries:/ {n += $2} /^overrun:/ {n += $2} END {print n + 0}'
+}
+
+measure() { # label, seconds or a command: display flushes and CPU while it runs
+    local what=$1 k s c0 c1 p0 p1 t0 t1 n
+    shift
+    k=$(pgrep -x kwin_wayland | head -1); s=$(pgrep -x plasmashell | head -1)
+    flush_start
+    c0=$(ticks "$k"); p0=$(ticks "$s"); t0=$(date +%s.%N)
+    "$@"
+    t1=$(date +%s.%N); c1=$(ticks "$k"); p1=$(ticks "$s"); n=$(flush_stop)
+    awk -v w="$what" -v n="$n" -v c="$((${c1:-0} - ${c0:-0}))" -v p="$((${p1:-0} - ${p0:-0}))" \
+        -v t0="$t0" -v t1="$t1" -v hz="$(getconf CLK_TCK)" 'BEGIN { t = t1 - t0
+        printf "-- %s: %.1f s, %d display flushes (%.1f/s), KWin CPU %.0f%%, plasmashell CPU %.0f%% of one core\n",
+            w, t, n, n / t, 100 * c / hz / t, 100 * p / hz / t }'
+}
+
+grab() { # name
+    sudo python3 /tmp/grab.py "/tmp/$1.png" && sudo chmod a+r "/tmp/$1.png"
+}
+
+session() { # label, KEY=VALUE...
+    local label=$1 since k p
+    shift
+    echo "== real Plasma session: $label ($*)"
+    mkdir -p ~/.config/environment.d ~/.config/systemd/user/$UNIT.d
+    printf '%s\n' "$@" >~/.config/environment.d/90-gpu-test.conf
+    { echo "[Service]"; printf 'Environment="%s"\n' "$@" "QT_LOGGING_RULES=kwin_*.debug=true"
+    } >~/.config/systemd/user/$UNIT.d/90-gpu-test.conf
+    since=$(date '+%Y-%m-%d %H:%M:%S')
+    sudo systemctl stop display-manager
+    sleep 3
+    # Leftovers of the old session's environment would win over environment.d
+    systemctl --user unset-environment KWIN_RENDER_NODES MESA_LOADER_DRIVER_OVERRIDE VK_DRIVER_FILES
+    systemctl --user daemon-reload
+    sudo systemctl start display-manager
+    sleep 35
+    k=$(pgrep -x kwin_wayland | head -1)
+    echo "-- kwin_wayland pid ${k:-none}, user $(ps -o user= -p "${k:-0}"), $(systemctl --user is-active $UNIT)"
+    gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.supportInformation 2>&1 |
+        sed 's/\\n/\n/g' | grep -E '^Name:|Compositing Type|renderer string|OpenGL version string|Geometry|Refresh|Atomic' | head -12
+    for p in kwin_wayland plasmashell; do
+        for i in $(pgrep -x $p); do
+            echo "-- $p $i maps: $(sudo grep -oE 'libvulkan_[a-z_]+\.so|zink_dri\.so|libgallium[^ ]*\.so' /proc/$i/maps | sort -u | tr '\n' ' ')"
+            echo "   opened: $(sudo ls -l /proc/$i/fd | grep -oE '/dev/(dri/[a-zA-Z0-9]+|udmabuf)' | sort | uniq -c | tr -s ' \n' ' ')"
+        done
+    done
+    grab "$label-desktop"
+    export WAYLAND_DISPLAY=$(cd $XDG_RUNTIME_DIR && ls -d wayland-? | head -1)
+    measure "idle desktop" sleep 8
+    env "$@" QT_QPA_PLATFORM=wayland konsole >/tmp/konsole-$label.log 2>&1 &
+    sleep 6
+    grab "$label-konsole"
+    (sleep 14; grab "$label-glmark" >/tmp/grab-$label.txt 2>&1) &
+    measure "glmark2 fullscreen" env "$@" timeout 90 glmark2-es2-wayland --fullscreen --swap-mode immediate \
+        -b build:use-vbo=true:duration=8 -b texture:duration=8 -b effect2d:duration=8 -b desktop:duration=8 \
+        >/tmp/glmark-$label.txt 2>&1
+    grep '^-- glmark2' /tmp/glmark-$label.txt; cat /tmp/grab-$label.txt
+    grep -E 'GL_RENDERER|\] |Score|rror|Surface Size' /tmp/glmark-$label.txt | head -20
+    echo "-- KWin still pid $(pgrep -x kwin_wayland | tr '\n' ' ')(was $k); restarts: $(systemctl --user show -p NRestarts --value $UNIT)"
+    echo "-- KWin journal, filtered:"
+    journalctl --user -b --since "$since" --no-pager -o cat _COMM=kwin_wayland |
+        grep -iE 'primary GPU|render device|import|kwin_drm|mesa|vulkan|error|fail|layer' |
+        cut -c1-220 | sort | uniq -c | sort -rn | head -25
+    echo "-- crashes: $(coredumpctl --no-pager --no-legend list --since "$since" 2>/dev/null | tail -8)"
+}
+
+for r in ${*:-software zink}; do
+    case $r in
+    software) session software KWIN_RENDER_NODES=/dev/dri/renderD128 LIBGL_ALWAYS_SOFTWARE=1 ;;
+    zink) session zink KWIN_RENDER_NODES=/dev/dri/renderD129 MESA_LOADER_DRIVER_OVERRIDE=zink VK_DRIVER_FILES=$VENUS_ICD ;;
+    esac
+done
+for f in ${SHOTS:-zink-desktop zink-konsole zink-glmark}; do
+    [ -s /tmp/$f.png ] && [ "$(stat -c %s /tmp/$f.png)" -lt 900000 ] || continue
+    echo "== SHOT-BEGIN $f $(md5sum </tmp/$f.png | cut -c1-32)"
+    base64 -w 76 /tmp/$f.png
+    echo "== SHOT-END $f"
+done

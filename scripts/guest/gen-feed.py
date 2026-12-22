@@ -2,8 +2,9 @@
 """Print a shell script that types the guest test scripts into a live guest's
 serial console and runs a command there (pipe its output into hvctl boot-iso).
 
-    gen-feed.py TITLE GUEST_COMMAND SECONDS_TO_WAIT > feed.sh
-The guest gets kwin-zink-test.sh as /tmp/kw.sh and zink-gbm-test.py as /tmp/zg.py.
+    gen-feed.py TITLE GUEST_COMMAND SECONDS_TO_WAIT [FILE=NAME ...] > feed.sh
+The guest gets kwin-zink-test.sh as /tmp/kw.sh and zink-gbm-test.py as /tmp/zg.py,
+plus each extra FILE (in this folder) as /tmp/NAME.
 """
 import base64, gzip, os, sys
 
@@ -21,6 +22,9 @@ lines = ["#!/bin/bash", "# " + title, "sleep 100", "printf 'liveuser\\r'; sleep 
          "printf 'stty -echo; rm -f /tmp/*.b64\\r'; sleep 1"]
 lines += chunks(os.path.join(HERE, 'kwin-zink-test.sh'), 'kw.sh')
 lines += chunks(os.path.join(HERE, 'zink-gbm-test.py'), 'zg.py')
+for extra in sys.argv[4:]:
+    path, name = extra.split('=')
+    lines += chunks(os.path.join(HERE, path), name)
 lines.append("printf '%s\\r' '" + cmd + "'")
 lines.append("sleep " + wait)
 print("\n".join(lines))

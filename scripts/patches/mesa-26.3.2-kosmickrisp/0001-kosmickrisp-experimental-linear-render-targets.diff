@@ -25,7 +25,7 @@ index f4548044..d4deab29 100644
  
  extern enum kk_experimental kk_mesa_experimental_flags;
 diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
-index de27a6d6..04d8de1c 100644
+index de27a6d6..e8ebaab4 100644
 --- a/src/kosmickrisp/vulkan/kk_image.c
 +++ b/src/kosmickrisp/vulkan/kk_image.c
 @@ -7,6 +7,7 @@
@@ -60,6 +60,39 @@ index de27a6d6..04d8de1c 100644
        return VK_ERROR_FORMAT_NOT_SUPPORTED;
  
     if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
+@@ -565,6 +570,32 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
+                            &image->planes[plane].layout);
+    }
+ 
++   /* Experimental: a single-plane LINEAR image takes the row pitch of a
++    * chained VkImageDrmFormatModifierExplicitCreateInfoEXT (modifier
++    * LINEAR, offset 0). KosmicKrisp does not offer
++    * VK_EXT_image_drm_format_modifier: this is for a Venus host that turns
++    * DRM_FORMAT_MOD_LINEAR images into LINEAR ones and must keep the layout
++    * of buffers shared between guest processes. Metal accepts any
++    * bytesPerRow that is a multiple of the linear alignment.
++    */
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info =
++      vk_find_struct_const(pCreateInfo->pNext,
++                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   if (KK_EXPERIMENTAL(LINEAR_RENDER_TARGET) && explicit_info &&
++       image->plane_count == 1 && pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR &&
++       explicit_info->drmFormatModifier == 0 /* DRM_FORMAT_MOD_LINEAR */ &&
++       explicit_info->drmFormatModifierPlaneCount == 1) {
++      const VkSubresourceLayout *want = &explicit_info->pPlaneLayouts[0];
++      struct kk_image_layout *layout = &image->planes[0].layout;
++      if (want->offset != 0 || want->rowPitch < layout->linear_stride_B ||
++          want->rowPitch > UINT32_MAX || want->rowPitch % layout->align_B != 0)
++         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      layout->linear_stride_B = want->rowPitch;
++      layout->layer_stride_B = layout->linear_stride_B * layout->height_px;
++      layout->size_B = layout->layer_stride_B;
++      layout->level_offsets_B[1] = layout->layer_stride_B;
++   }
++
+    return VK_SUCCESS;
+ }
+ 
 diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
 index 04530e99..d60ffff8 100644
 --- a/src/kosmickrisp/vulkan/kk_image_layout.c

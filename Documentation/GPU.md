@@ -821,10 +821,51 @@ stack into separate folders.
   host one, and KosmicKrisp always picks its own pitch, so KWin cannot
   import these client buffers.
 
-Next step: let KosmicKrisp take an explicit row pitch for LINEAR images
-(Metal's `newTextureWithDescriptor:offset:bytesPerRow:` accepts any pitch
-that is a multiple of its linear alignment), and have 0010 pass the
-requested layout on. Not done yet.
+### Run 27: KWin presents frames rendered on the M5
+
+Two changes, both experimental:
+
+* The KosmicKrisp diff (third version) lets a single-plane LINEAR image
+  take the row pitch of a chained
+  `VkImageDrmFormatModifierExplicitCreateInfoEXT` (modifier LINEAR,
+  offset 0), under the `linear_render_target` flag. The pitch must be at
+  least KosmicKrisp's own and a multiple of Metal's linear alignment.
+  KosmicKrisp does not offer `VK_EXT_image_drm_format_modifier`, so only
+  a host that chains this struct itself, like 0013, uses it.
+* virglrenderer 0013 (`experimental/`, needs 0010) keeps that struct
+  chained when it turns a DRM-modifier image into a LINEAR one. 0010's
+  layout check stays: a driver that ignores the struct still gets
+  refused.
+
+On the host, `kk-linear-render 1280` and `kk-linear-render 3328` (256×256
+image) get the requested pitch and pass the readback with 0 of 65,536
+pixels wrong. `kk-linear-render 1028` is refused with
+`VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`.
+
+In the guest (run 27):
+
+* `zink-gbm-test.py`: 0 failed. The host logged no layout mismatch.
+* glmark2 `--validate` ran (1,294 commands).
+* **In the timed fullscreen glmark2 run, the nested KWin presented 105
+  frames in 180.4 s (0.6 per second)**, using 13.59 s of CPU. Its
+  screenshot (1920×1080) shows glmark2's first scene, the horse of
+  `build`, composited by KWin. This is the first time a client frame
+  rendered on the M5 through Zink, Venus and KosmicKrisp was composited
+  by KWin on the same path.
+* glmark2 got no further than that first scene. After 150 s, glmark2's
+  main thread and Zink's threads waited on futexes, and its WSI thread
+  (`vn_wsi`) was in `poll`. KWin's log has
+  `zink: couldn't allocate memory: heap=0 size=1743872` twice. The host
+  logged no error for it (virglrenderer does not log failed
+  allocations), so the cause is not known yet. The Venus shared memory
+  region is 4 GiB and held 249 MB of blobs (154 created, 141 released).
+* Before glmark2, KWin presented 0 frames with only Konsole, as in every
+  run so far. So Konsole's frames still do not get through.
+* Host counters: 35,505 SUBMIT_3D, 17,414 fences signalled, 14 contexts.
+  The run ended at its 720 s timeout.
+
+Next: find which allocation fails and why, and why frames come at 0.6 per
+second.
 
 ### Not yet tested
 
@@ -839,8 +880,9 @@ requested layout on. Not done yet.
 1. **Linear render targets in KosmicKrisp.** Make LINEAR colour attachments
    possible, with input attachments that do not use texture arrays for
    them. This is driver work in Mesa. A first experimental patch is described above
-   (runs 18–26). With it, Zink's dma-buf export works, but KWin cannot
-   import client buffers whose row pitch differs from KosmicKrisp's own.
+   (runs 18–27). With it and 0013, KWin composites glmark2's frames on
+   the GPU, at 0.6 per second so far, and glmark2 stalls after its
+   first scene.
 2. **Optimal images behind the LINEAR modifier.** Every user of these
    buffers is a Venus context in the same host process with the same
    driver. The host could therefore back LINEAR-modifier images with

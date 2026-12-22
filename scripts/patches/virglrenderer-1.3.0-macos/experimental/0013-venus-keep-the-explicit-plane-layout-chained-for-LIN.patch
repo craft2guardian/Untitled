@@ -1,0 +1,48 @@
+From e014c6117a9c18157a849f513f7caafe0bb4a74f Mon Sep 17 00:00:00 2001
+From: hv <hv@localhost>
+Date: Tue, 22 Dec 2026 18:02:49 +1030
+Subject: [PATCH] venus: keep the explicit plane layout chained for LINEAR
+ images
+
+A driver that knows VkImageDrmFormatModifierExplicitCreateInfoEXT on a
+LINEAR image (KosmicKrisp with MESA_KK_EXPERIMENTAL=linear_render_target)
+can then give the image the row pitch the guest asked for, as Mesa's WSI
+aligns the rows of shared linear buffers. Other drivers ignore it, and the
+layout check still refuses a mismatch.
+---
+ src/venus/vkr_image.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index 94ef7ea..0d49f45 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -12,10 +12,9 @@
+ /*
+  * VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT with DRM_FORMAT_MOD_LINEAR becomes
+  * VK_IMAGE_TILING_LINEAR (see vkr_apple_get_format_properties2). An explicit
+- * plane layout must be the one the host gives a linear image: images are
+- * shared only between devices of this process, so producer and consumer see
+- * the same host layout. With check_layout the host layout is checked on a
+- * throwaway image.
++ * plane layout must be the one the host gives the linear image: the driver
++ * may take its row pitch (KosmicKrisp, experimental) or pick its own. With
++ * check_layout the host layout is checked on a throwaway image.
+  */
+ static VkResult
+ vkr_apple_fix_image_create_info(struct vkr_device *dev,
+@@ -51,8 +50,9 @@ vkr_apple_fix_image_create_info(struct vkr_device *dev,
+ 
+    info->tiling = VK_IMAGE_TILING_LINEAR;
+    vkr_apple_remove_struct(info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+-   vkr_apple_remove_struct(info,
+-                           VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   /* The explicit layout stays chained: a driver that knows it (KosmicKrisp
++    * with MESA_KK_EXPERIMENTAL=linear_render_target) uses its row pitch for
++    * the LINEAR image, others ignore it and the check below decides. */
+ 
+    if (check_layout && have_wanted) {
+       struct vn_device_proc_table *vk = &dev->proc_table;
+-- 
+2.54.0 (Apple Git-157)
+

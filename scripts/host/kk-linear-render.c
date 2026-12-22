@@ -18,9 +18,15 @@
  *   MESA_KK_EXPERIMENTAL=linear_render_target \
  *   VK_DRIVER_FILES=$T/prefix-kk/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json ./kk-linear-render
  * Prints "KR ok" or "KR FAIL" for each step; exit status 0 only if all pass.
+ *
+ * With an argument, ./kk-linear-render ROWPITCH chains a
+ * VkImageDrmFormatModifierExplicitCreateInfoEXT (modifier LINEAR, offset 0,
+ * that row pitch) the way virglrenderer 0013 passes a guest's layout on, and
+ * checks that the image gets that row pitch (runs 25-27).
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -45,8 +51,9 @@ check(int ok, const char *what, VkResult r)
    } while (0)
 
 int
-main(void)
+main(int argc, char **argv)
 {
+   const VkDeviceSize want_pitch = argc > 1 ? strtoull(argv[1], NULL, 0) : 0;
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .apiVersion = VK_API_VERSION_1_3 };
    const char *iext = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
@@ -87,6 +94,15 @@ main(void)
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   const VkSubresourceLayout plane = { .offset = 0, .rowPitch = want_pitch };
+   VkImageDrmFormatModifierExplicitCreateInfoEXT explicit_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+      .drmFormatModifier = 0, /* DRM_FORMAT_MOD_LINEAR */
+      .drmFormatModifierPlaneCount = 1,
+      .pPlaneLayouts = &plane,
+   };
+   if (want_pitch)
+      fl.pNext = &explicit_info;
    VkImageCreateInfo imci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                               .pNext = &fl,
                               .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
@@ -129,6 +145,8 @@ main(void)
    vkGetImageSubresourceLayout(dev, image, &sub, &layout);
    printf("   layout: offset %llu, rowPitch %llu, size %llu\n", (unsigned long long)layout.offset,
           (unsigned long long)layout.rowPitch, (unsigned long long)layout.size);
+   if (want_pitch)
+      check(layout.rowPitch == want_pitch, "row pitch is the requested one", VK_SUCCESS);
 
    VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                  .image = image,

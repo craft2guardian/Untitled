@@ -362,9 +362,10 @@ it. The device model (`VirtioGPU2D` with a `Renderer3D`,
   later fence on a ring answers the earlier ones.
 * host blobs whose memory is the renderer's (a host pointer from
   `virgl_renderer_resource_get_map_ptr`). The pointer is checked for 16 KiB
-  alignment before `mapMemory`. A renderer blob, or a context, is released
-  only after its memory is out of the host-visible region. The region is
-  4 GiB for this device.
+  alignment before `mapMemory`. A renderer blob is released only after its
+  memory is out of the host-visible region. A destroyed context's blobs stay
+  mapped until the guest unmaps or releases them (since run 35). The region
+  is 4 GiB for this device.
 
 On the host, `VirglRenderer` (HypervisorVZ) opens `libvirglrenderer` with
 `dlopen` through a small C shim (`Sources/CVirglShim`). Nothing links it,
@@ -956,6 +957,38 @@ frame log. With only Konsole, the test counted 0 frames while KWin ran and
 failed" in the log. So the zero counts before glmark2 in earlier runs say
 nothing, and other small counts can be too low. Runs 13 to 17 really did
 fail: their KWin logs have the layer error for every frame.
+
+### Runs 34 and 35: the real Plasma session (not working yet)
+
+`scripts/guest/plasma-session-test.sh` restarts a live guest's own Plasma
+session with KWin and the apps on Zink. KWin renders on our GPU
+(`KWIN_RENDER_NODES=/dev/dri/renderD129`) and shows on `card0`. By its source,
+it then reads each frame back and copies it into a `card0` buffer. The
+test counts display flushes in the guest kernel, and `scanout-grab.py` reads
+the picture from `card0`'s own framebuffer.
+
+* **Run 34 measured nothing.** The serial login kept the old session's KWin
+  alive. The script now stops it and checks for a new one.
+* **Software baseline (run 35),** real session, 1920×1200, 4 vCPU: glmark2
+  score 149, 39.1 display flushes per second during glmark2, KWin at 66% of
+  one core. No flushes while the desktop was idle.
+* **Run 35, Zink: wrong device.** KWin ran on
+  "zink Vulkan 1.4(llvmpipe ...)", not on the M5. Forcing Zink also applies
+  to KWin's software device (`/dev/udmabuf`), which then probably no longer
+  counts as software and is the one KWin pairs with `card0`. The script now
+  removes `/dev/udmabuf` for the Zink session. Not yet tested.
+* **Run 35: the VM crashed** during that session. Apple's VM process stopped
+  with SIGTRAP while its four vCPU threads reported an error in the same
+  millisecond. Our device had taken 39 blobs out of the host-visible region,
+  but the guest had asked for only 32. When a guest process exits, the device
+  removed all blobs of its context at once, although another process can
+  still use them.
+
+**Fix, tested only with unit tests.** Blobs of a destroyed context stay
+mapped until the guest unmaps or releases them. Each mapping is now an alias
+of the renderer's pages (`mach_vm_remap`), so it outlives the renderer's own.
+That this caused the crash fits the evidence but is not proven, and the fix
+has not run in a guest.
 
 ### Not yet tested
 

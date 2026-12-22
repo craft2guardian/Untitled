@@ -49,7 +49,7 @@ grab() { # name
 }
 
 session() { # label, KEY=VALUE...
-    local label=$1 since k p
+    local label=$1 since k p old
     shift
     echo "== real Plasma session: $label ($*)"
     mkdir -p ~/.config/environment.d ~/.config/systemd/user/$UNIT.d
@@ -57,8 +57,15 @@ session() { # label, KEY=VALUE...
     { echo "[Service]"; printf 'Environment="%s"\n' "$@" "QT_LOGGING_RULES=kwin_*.debug=true"
     } >~/.config/systemd/user/$UNIT.d/90-gpu-test.conf
     since=$(date '+%Y-%m-%d %H:%M:%S')
+    old=$(pgrep -x kwin_wayland | head -1)
+    sudo systemctl daemon-reload
     sudo systemctl stop display-manager
-    sleep 3
+    # The serial login keeps the user's systemd running, and with it the old
+    # session's KWin and shell: stop them too, or the next session fails.
+    timeout 40 systemctl --user stop plasma-workspace-wayland.target graphical-session.target $UNIT
+    for i in $(seq 20); do pgrep -x 'kwin_wayland|plasmashell' >/dev/null || break; sleep 1; done
+    pgrep -xl 'kwin_wayland|plasmashell|startplasma-way' | sed 's/^/-- still running after the stop: /'
+    systemctl --user reset-failed
     # Leftovers of the old session's environment would win over environment.d
     systemctl --user unset-environment KWIN_RENDER_NODES MESA_LOADER_DRIVER_OVERRIDE VK_DRIVER_FILES
     systemctl --user daemon-reload
@@ -66,6 +73,13 @@ session() { # label, KEY=VALUE...
     sleep 35
     k=$(pgrep -x kwin_wayland | head -1)
     echo "-- kwin_wayland pid ${k:-none}, user $(ps -o user= -p "${k:-0}"), $(systemctl --user is-active $UNIT)"
+    if [ -z "$k" ] || [ "$k" = "$old" ]; then
+        echo "-- no new KWin (old pid ${old:-none}); not measuring"
+        systemctl --user --no-pager status $UNIT | tail -25
+        journalctl --user -b --since "$since" --no-pager -o cat | tail -40 | cut -c1-200
+        sudo journalctl -b -u display-manager --since "$since" --no-pager -o cat | tail -20 | cut -c1-200
+        return
+    fi
     gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.supportInformation 2>&1 |
         sed 's/\\n/\n/g' | grep -E '^Name:|Compositing Type|renderer string|OpenGL version string|Geometry|Refresh|Atomic' | head -12
     for p in kwin_wayland plasmashell; do

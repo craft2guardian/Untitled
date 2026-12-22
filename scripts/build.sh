@@ -39,6 +39,9 @@ fi
 codesign --force --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" --timestamp=none --options runtime "$APP"
 
 mkdir -p build
+# A new file, not new contents: macOS kills a signed program whose file was
+# overwritten in place after it had run.
+rm -f build/hvctl
 cp "$BIN/hvctl" build/hvctl
 codesign --verify --strict "$APP"
 echo "Built $APP and build/hvctl ($CONFIG, signed with identity '$SIGN_IDENTITY')"

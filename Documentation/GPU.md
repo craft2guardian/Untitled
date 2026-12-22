@@ -84,7 +84,7 @@ Each stage is verified on the M5 before the next one starts.
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
 | 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: with experimental patches, the real Plasma session of a live guest composites on the M5 and shows on the VM display: glmark2 2,422 against 149 in software (run 36), and it held up for 12 minutes of opening, loading and killing apps (run 38). OpenGL ES 2.0 / OpenGL 2.1 only. Costs up to 2 GB of host memory |
-| 6 | A setting per VM, for installed systems | ◐ 2026-12-22: works in an installed Fedora under hvctl (below); the app's window is not verified yet |
+| 6 | A setting per VM, for installed systems | ◐ 2026-12-22: works in a disposable installed Fedora, under hvctl and in the app (below) |
 
 ### Display path (decided in stage 2b)
 
@@ -1128,10 +1128,16 @@ disk with ext4, booted through EFI, SELinux enforcing, 4 vCPUs, 4 GiB, run by
 | GPU off, same guest | Back to llvmpipe by itself, no failed units; glmark2 189 |
 | Same VM started again in one process | Starts. hvctl's memory had dropped from 1,045 to 320 MB after the first run |
 
+In the **app** (`-startVM`), the same guest also ran Plasma on the GPU without
+crashes and powered off from inside. glmark2 scored 1,296 there, about half
+the hvctl result; the cause was not measured. The app's memory was not
+recorded during that run.
+
 ### Not yet tested
 
-* **The HYPERVISOR app's window**, and results from the second run in one
-  process.
+* **Input, resizing and the Settings section in the app's window** by hand,
+  and benchmark results from the second run in one process (the guest used the
+  GPU, but the Mac slept during the run).
 * **An installation made by Fedora's own installer**, or an existing one with
   the user's own settings.
 * **The cost of the copy to the framework's display (card0).** Frames are copied through the CPU, about 0.15 ms per

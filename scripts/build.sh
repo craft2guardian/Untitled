@@ -13,14 +13,7 @@ cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"   # "-" = ad-hoc
 ENTITLEMENTS="Resources/HYPERVISOR.entitlements"
-APP_ENTITLEMENTS="$ENTITLEMENTS"
 GPU="${HYPERVISOR_GPU:-0}"
-# Library validation accepts only libraries signed by the app's own team. An
-# ad-hoc signature has no team, so an ad-hoc GPU build needs an exception. It
-# covers this app only; the normal build and signed builds do not get it.
-if [[ "$GPU" == 1 && "$SIGN_IDENTITY" == "-" ]]; then
-  APP_ENTITLEMENTS="Resources/HYPERVISOR-GPU.entitlements"
-fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: building the macOS app requires macOS." >&2; exit 1
@@ -43,7 +36,7 @@ cp "$BIN/HYPERVISOR" "$APP/Contents/MacOS/HYPERVISOR"
 if [[ "$GPU" == 1 ]]; then
   SIGN_IDENTITY="$SIGN_IDENTITY" scripts/bundle-gpu.sh "$APP"
 fi
-codesign --force --sign "$SIGN_IDENTITY" --entitlements "$APP_ENTITLEMENTS" --timestamp=none --options runtime "$APP"
+codesign --force --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" --timestamp=none --options runtime "$APP"
 
 mkdir -p build
 cp "$BIN/hvctl" build/hvctl

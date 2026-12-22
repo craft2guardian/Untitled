@@ -43,7 +43,7 @@ Each stage is verified on the M5 before the next one starts.
 | 4a | Host stack: virglrenderer with Venus on MoltenVK, built and running on the Mac | ✅ verified 2026-12-21 (below) |
 | 4b | Our virtio-gpu drives virglrenderer: Venus capset, CONTEXT_INIT, SUBMIT_3D, fences, host blobs via mapped pointers | ✅ verified 2026-12-21 (below) |
 | 4c | Guest Vulkan through Venus: device found, GPU work runs, results correct | ✅ verified 2026-12-21 for transfer work (below); rendering and compute shaders not yet tested |
-| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: on KosmicKrisp (not MoltenVK), Zink renders on the M5 with verified pixels, up to OpenGL ES 2.0 / OpenGL 2.1 only (no transform feedback). With experimental patches, a nested headless KWin composites and presents on it: glmark2 score 2,178 and 2,247 against 156 on llvmpipe (runs 31 and 32, below). Not the desktop session on the VM display yet |
+| 5 | Fedora KDE on venus/Zink; measure against llvmpipe | ◐ 2026-12-22: with experimental patches, the real Plasma session of a live guest composites on the M5 and shows on the VM display: glmark2 2,422 against 149 in software (run 36, one run). OpenGL ES 2.0 / OpenGL 2.1 only. Not in the app or an installed VM yet; long-run stability and memory use are open |
 
 ### Display path (decided in stage 2b)
 
@@ -958,7 +958,7 @@ failed" in the log. So the zero counts before glmark2 in earlier runs say
 nothing, and other small counts can be too low. Runs 13 to 17 really did
 fail: their KWin logs have the layer error for every frame.
 
-### Runs 34 and 35: the real Plasma session (not working yet)
+### Runs 34 to 36: the real Plasma session
 
 `scripts/guest/plasma-session-test.sh` restarts a live guest's own Plasma
 session with KWin and the apps on Zink. KWin renders on our GPU
@@ -976,7 +976,7 @@ the picture from `card0`'s own framebuffer.
   "zink Vulkan 1.4(llvmpipe ...)", not on the M5. Forcing Zink also applies
   to KWin's software device (`/dev/udmabuf`), which then probably no longer
   counts as software and is the one KWin pairs with `card0`. The script now
-  removes `/dev/udmabuf` for the Zink session. Not yet tested.
+  removes `/dev/udmabuf` for the Zink session.
 * **Run 35: the VM crashed** during that session. Apple's VM process stopped
   with SIGTRAP while its four vCPU threads reported an error in the same
   millisecond. Our device had taken 39 blobs out of the host-visible region,
@@ -984,18 +984,41 @@ the picture from `card0`'s own framebuffer.
   removed all blobs of its context at once, although another process can
   still use them.
 
-**Fix, tested only with unit tests.** Blobs of a destroyed context stay
-mapped until the guest unmaps or releases them. Each mapping is now an alias
-of the renderer's pages (`mach_vm_remap`), so it outlives the renderer's own.
-That this caused the crash fits the evidence but is not proven, and the fix
-has not run in a guest.
+**The fix.** Blobs of a destroyed context stay mapped until the guest unmaps
+or releases them. Each mapping is now an alias of the renderer's pages
+(`mach_vm_remap`), so it outlives the renderer's own.
+
+**Run 36, with both changes: it works.** KWin, plasmashell and the apps ran
+on the M5 through Zink, and KWin showed its frames on `card0` ("chose cpu
+import"). Same boot steps and scenes as the baseline, 1920×1200, 4 vCPU:
+
+| Real Plasma session | Zink on the M5 (run 36) | Software (run 35) |
+|---|---|---|
+| build (use-vbo=true) | 2,920 FPS | 208 FPS |
+| texture | 2,886 FPS | 235 FPS |
+| effect2d | 2,898 FPS | 135 FPS |
+| desktop | 988 FPS | 25 FPS |
+| glmark2 score | 2,422 | 149 |
+| Display flushes during glmark2 | 53.8/s | 39.1/s |
+| KWin CPU | 12% of one core | 66% of one core |
+
+* The pictures read from `card0`'s framebuffer show the wallpaper, panel,
+  Konsole and glmark2's cube. (Their banding is the tool's 4 bits per
+  channel.)
+* No crash. 19 contexts were created and destroyed, 188 blobs were mapped and
+  188 unmapped, all at the guest's request, and the guest powered off
+  normally. That supports the diagnosis of run 35's crash, but it is one
+  run, with a different device choice than run 35.
+* hvctl's memory peaked at 1,870 MB, far above the 408 MB of the nested test,
+  and was still 1,332 MB seconds before the VM stopped. Whether it grows
+  over a longer session is not measured.
+* The Zink session lasted under two minutes.
 
 ### Not yet tested
 
-* **The real desktop session.** All KWin results are from a nested,
-  headless KWin. Plasma itself still renders on llvmpipe.
-* **Composition onto the framework's display (card0).** KWin's frames
-  would have to be copied through the CPU, about 0.15 ms per
+* **An installed VM, and the HYPERVISOR app's window.** Run 36 was a live
+  guest under hvctl, without a window.
+* **The cost of the copy to the framework's display (card0).** Frames are copied through the CPU, about 0.15 ms per
   1920×1200 frame (stage 3b).
 * **Stability.** No run went on for more than 12 minutes. Custom
   border colours are an experimental option in KosmicKrisp.
